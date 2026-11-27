@@ -1,0 +1,12 @@
+{
+  "name": "budots-music-app",
+  "version": "1.0.0",
+  "description": "Budots — Black & Green Spotify-inspired responsive web app powered by Deezer API and SoundCloud SC.Widget.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
