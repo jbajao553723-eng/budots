@@ -5,7 +5,12 @@ import {
   normalizeSoundCloudTrack,
 } from './api.js';
 import { SpotCloudPlayer, EQ_PRESETS } from './player.js';
-import { OfflineStore, formatBytes } from './offline.js';
+import {
+  OfflineStore,
+  formatBytes,
+  downloadPlaylistAsZip,
+  exportPlaylistAsJson,
+} from './offline.js';
 
 // ==================== HELPERS ====================
 
@@ -1833,7 +1838,8 @@ async function renderAlbumView(albumId) {
         <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
       </button>
       <button class="outline-btn" id="btn-hero-shuffle">Shuffle</button>
-      <button class="outline-btn" id="btn-hero-download-all">Download Offline</button>
+      <button class="outline-btn" id="btn-hero-download-all">Save Offline</button>
+      <button class="outline-btn" id="btn-hero-download-zip">Download ZIP (.mp3)</button>
     </div>
 
     ${renderTrackTableHtml(tracks, 'album-tracks')}
@@ -1847,6 +1853,9 @@ async function renderAlbumView(albumId) {
     playTrackFromList(tracks, Math.floor(Math.random() * tracks.length));
   });
   document.getElementById('btn-hero-download-all')?.addEventListener('click', () => downloadMultipleTracks(tracks));
+  document.getElementById('btn-hero-download-zip')?.addEventListener('click', (e) =>
+    handlePlaylistZipDownload(album.title, tracks, e.currentTarget)
+  );
 }
 
 // ==================== VIEW: DEEZER PLAYLIST ====================
@@ -1880,7 +1889,9 @@ async function renderDeezerPlaylistView(playlistId) {
         <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
       </button>
       <button class="outline-btn" id="btn-hero-shuffle">Shuffle</button>
-      <button class="outline-btn" id="btn-hero-download-all">Download Offline</button>
+      <button class="outline-btn" id="btn-hero-download-all">Save Offline</button>
+      <button class="outline-btn" id="btn-hero-download-zip">Download ZIP (.mp3)</button>
+      <button class="outline-btn" id="btn-hero-export-json">Export JSON</button>
     </div>
 
     ${renderTrackTableHtml(tracks, 'deezer-playlist')}
@@ -1894,6 +1905,13 @@ async function renderDeezerPlaylistView(playlistId) {
     playTrackFromList(tracks, Math.floor(Math.random() * tracks.length));
   });
   document.getElementById('btn-hero-download-all')?.addEventListener('click', () => downloadMultipleTracks(tracks));
+  document.getElementById('btn-hero-download-zip')?.addEventListener('click', (e) =>
+    handlePlaylistZipDownload(pl.title, tracks, e.currentTarget)
+  );
+  document.getElementById('btn-hero-export-json')?.addEventListener('click', () => {
+    exportPlaylistAsJson(pl.title, pl.description || '', tracks);
+    showToast(`Exported "${pl.title}" playlist JSON`, 'success');
+  });
 }
 
 // ==================== VIEW: GENRE ====================
@@ -2011,7 +2029,9 @@ function renderUserCollectionView({
       ${
         tracks.length
           ? `<button class="outline-btn" id="btn-hero-shuffle">Shuffle</button>
-             <button class="outline-btn" id="btn-hero-download-all">Download Offline</button>`
+             <button class="outline-btn" id="btn-hero-download-all">Save Offline</button>
+             <button class="outline-btn" id="btn-hero-download-zip">Download ZIP (.mp3)</button>
+             <button class="outline-btn" id="btn-hero-export-json">Export JSON</button>`
           : ''
       }
       ${
@@ -2033,6 +2053,13 @@ function renderUserCollectionView({
   });
   document.getElementById('btn-hero-download-all')?.addEventListener('click', () => {
     downloadMultipleTracks(tracks);
+  });
+  document.getElementById('btn-hero-download-zip')?.addEventListener('click', (e) => {
+    handlePlaylistZipDownload(title, tracks, e.currentTarget);
+  });
+  document.getElementById('btn-hero-export-json')?.addEventListener('click', () => {
+    exportPlaylistAsJson(title, description || '', tracks);
+    showToast(`Exported "${title}" playlist JSON`, 'success');
   });
   document.getElementById('btn-delete-playlist')?.addEventListener('click', () => {
     deleteCustomPlaylist(customPlaylistId);
@@ -2076,6 +2103,7 @@ async function renderDownloadsView() {
       ${
         tracks.length
           ? `<button class="outline-btn" id="btn-offline-shuffle">Shuffle</button>
+             <button class="outline-btn" id="btn-offline-zip">Download All (.zip)</button>
              <button class="outline-btn danger" id="btn-offline-clear">Clear Downloads</button>`
           : ''
       }
@@ -2097,6 +2125,9 @@ async function renderDownloadsView() {
     state.shuffle = true;
     els.btnShuffle.classList.add('active');
     playTrackFromList(tracks, Math.floor(Math.random() * tracks.length));
+  });
+  document.getElementById('btn-offline-zip')?.addEventListener('click', (e) => {
+    handlePlaylistZipDownload('Budots Offline Songs', tracks, e.currentTarget);
   });
   document.getElementById('btn-offline-clear')?.addEventListener('click', async () => {
     await OfflineStore.clearAll();
@@ -2768,6 +2799,69 @@ async function removeOfflineTrack(uid) {
     renderDownloadsView();
   }
 }
+
+async function handlePlaylistZipDownload(playlistName, tracks, buttonEl = null) {
+  if (!tracks || !tracks.length) {
+    showToast('No tracks in this playlist to download');
+    return;
+  }
+  const origLabel = buttonEl?.textContent || 'Download ZIP (.mp3)';
+  if (buttonEl) {
+    buttonEl.disabled = true;
+    buttonEl.textContent = `Preparing 1/${tracks.length}...`;
+  }
+  showToast(`Packaging "${playlistName}" as ZIP (.mp3 + .m3u)...`);
+
+  try {
+    const res = await downloadPlaylistAsZip(playlistName, tracks, ({ current, total }) => {
+      if (buttonEl) buttonEl.textContent = `Packaging ${current}/${total}...`;
+    });
+    await refreshOfflineTracks();
+    showToast(
+      `Downloaded "${playlistName}.zip" (${res.downloadedCount}/${res.total} songs · ${formatBytes(res.sizeBytes)})`,
+      'success'
+    );
+  } catch (err) {
+    showToast(err.message || 'Playlist ZIP download failed', 'error');
+  } finally {
+    if (buttonEl) {
+      buttonEl.disabled = false;
+      buttonEl.textContent = origLabel;
+    }
+  }
+}
+
+// Import Playlist (.json) from New Playlist Modal
+document.getElementById('import-playlist-file')?.addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const name = String(parsed.name || file.name.replace(/\.budots\.json$|\.json$/i, '')).trim() || 'Imported Playlist';
+    const tracks = Array.isArray(parsed.tracks) ? parsed.tracks.filter((t) => t && t.title) : [];
+    if (!tracks.length) {
+      showToast('No valid tracks found in playlist JSON', 'error');
+      return;
+    }
+    const pl = {
+      id: `pl-${Date.now()}`,
+      name,
+      description: String(parsed.description || 'Imported Budots playlist'),
+      tracks,
+      createdAt: Date.now(),
+    };
+    state.playlists.unshift(pl);
+    saveUserData();
+    renderSidebarLibrary();
+    closePlaylistModal();
+    navigate('custom-playlist', { id: pl.id });
+    showToast(`Imported "${pl.name}" (${tracks.length} songs)`, 'success');
+  } catch {
+    showToast('Invalid playlist JSON file', 'error');
+  }
+});
 
 async function exportOfflineMp3(uid) {
   try {
