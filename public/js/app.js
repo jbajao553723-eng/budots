@@ -4,7 +4,7 @@ import {
   normalizeDeezerTrack,
   normalizeSoundCloudTrack,
 } from './api.js';
-import { SpotCloudPlayer } from './player.js';
+import { SpotCloudPlayer, EQ_PRESETS } from './player.js';
 import { OfflineStore, formatBytes } from './offline.js';
 
 // ==================== HELPERS ====================
@@ -187,6 +187,42 @@ const els = {
   btnPwaInstall: document.getElementById('btn-pwa-install'),
   pwaInstallDesc: document.getElementById('pwa-install-desc'),
   btnDownloadIosProfile: document.getElementById('btn-download-ios-profile'),
+
+  // Studio (EQ, Volume, Loop, Sleep Timer & Appearance)
+  btnOpenStudio: document.getElementById('btn-open-studio'),
+  btnPlayerStudio: document.getElementById('btn-player-studio'),
+  studioModal: document.getElementById('studio-modal'),
+  btnCloseStudio: document.getElementById('btn-close-studio'),
+  sleepTimerBadge: document.getElementById('sleep-timer-badge'),
+  volumePct: document.getElementById('volume-pct'),
+  eqCanvas: document.getElementById('eq-visualizer-canvas'),
+  eqEngineStatus: document.getElementById('eq-engine-status'),
+  btnEqSaveOffline: document.getElementById('btn-eq-save-offline'),
+  studioVolPct: document.getElementById('studio-vol-pct'),
+  studioVolumeRange: document.getElementById('studio-volume-range'),
+  btnStudioMute: document.getElementById('btn-studio-mute'),
+  studioLoopStatus: document.getElementById('studio-loop-status'),
+  studioLoopModes: document.getElementById('studio-loop-modes'),
+  studioAbReadout: document.getElementById('studio-ab-readout'),
+  btnSetA: document.getElementById('btn-set-a'),
+  btnSetB: document.getElementById('btn-set-b'),
+  btnClearAb: document.getElementById('btn-clear-ab'),
+  btnBassBoost: document.getElementById('btn-bass-boost'),
+  btnEqReset: document.getElementById('btn-eq-reset'),
+  eqPresetChips: document.getElementById('eq-preset-chips'),
+  eqBandsGrid: document.getElementById('eq-bands-grid'),
+  studioSpeedVal: document.getElementById('studio-speed-val'),
+  studioSpeedChips: document.getElementById('studio-speed-chips'),
+  studioSleepVal: document.getElementById('studio-sleep-val'),
+  studioSleepChips: document.getElementById('studio-sleep-chips'),
+  customAccentPicker: document.getElementById('custom-accent-picker'),
+  accentSwatchGrid: document.getElementById('accent-swatch-grid'),
+  surfaceThemeGrid: document.getElementById('surface-theme-grid'),
+  prefDensityChips: document.getElementById('pref-density-chips'),
+  prefRadiusChips: document.getElementById('pref-radius-chips'),
+  prefGlowChips: document.getElementById('pref-glow-chips'),
+  prefFontChips: document.getElementById('pref-font-chips'),
+  btnResetAppearance: document.getElementById('btn-reset-appearance'),
 
   mainContent: document.getElementById('main-content'),
   mainScroll: document.getElementById('main-scroll'),
@@ -458,8 +494,15 @@ function addToQueue(track) {
 function playNextTrack(fromAutoEnd = false) {
   if (!state.queue.length) return;
 
+  if (fromAutoEnd && sleepState.mode === 'track') {
+    clearSleepTimer(false);
+    player.pause();
+    showToast('Sleep timer paused at end of song');
+    return;
+  }
+
   if (fromAutoEnd && state.repeat === 'one') {
-    player.playTrack(state.queue[state.queueIndex]);
+    player.restartTrack();
     return;
   }
 
@@ -738,6 +781,13 @@ function updateVolumeUI({ volume, muted }) {
   els.volumeSlider.setAttribute('aria-valuenow', String(effective));
   els.iconVolHigh.classList.toggle('hidden', effective === 0);
   els.iconVolMuted.classList.toggle('hidden', effective > 0);
+  if (els.volumePct) els.volumePct.textContent = `${effective}%`;
+  if (els.studioVolPct) els.studioVolPct.textContent = `${effective}%`;
+  if (els.studioVolumeRange) els.studioVolumeRange.value = String(effective);
+  if (els.btnStudioMute) {
+    els.btnStudioMute.textContent = effective === 0 ? 'Unmute' : 'Mute';
+    els.btnStudioMute.classList.toggle('active', effective === 0);
+  }
 }
 
 // Subscribe to player events
@@ -2433,12 +2483,7 @@ els.btnShuffle.addEventListener('click', () => {
 
 els.btnRepeat.addEventListener('click', () => {
   const order = ['off', 'all', 'one'];
-  state.repeat = order[(order.indexOf(state.repeat) + 1) % order.length];
-  els.btnRepeat.classList.toggle('active', state.repeat !== 'off');
-  els.repeatOneBadge.classList.toggle('hidden', state.repeat !== 'one');
-  const label = state.repeat === 'off' ? 'Repeat: Off' : state.repeat === 'all' ? 'Repeat: All' : 'Repeat: One';
-  els.btnRepeat.title = label;
-  showToast(label);
+  setLoopMode(order[(order.indexOf(state.repeat) + 1) % order.length], true);
 });
 
 els.btnMute.addEventListener('click', () => player.toggleMute());
@@ -2592,6 +2637,7 @@ document.addEventListener('keydown', (e) => {
     closePlaylistModal();
     closeAddToPlaylistModal();
     closeInstallModal();
+    closeStudioModal();
     els.contextMenu.classList.add('hidden');
     closeMobileSidebar();
     return;
@@ -2608,8 +2654,17 @@ document.addEventListener('keydown', (e) => {
   } else if (e.key === 'ArrowLeft') {
     e.preventDefault();
     player.seekBySeconds(-5);
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    player.setVolume(player.volume + 5);
+  } else if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    player.setVolume(player.volume - 5);
   } else if (e.key === 'm' || e.key === 'M') {
     player.toggleMute();
+  } else if (e.key === 'l' || e.key === 'L') {
+    const order = ['off', 'all', 'one'];
+    setLoopMode(order[(order.indexOf(state.repeat) + 1) % order.length], true);
   }
 });
 
@@ -2996,6 +3051,521 @@ window.addEventListener('online', () => {
   showToast('Back online', 'success');
   if (state.currentRoute.name === 'downloads') renderDownloadsView();
 });
+
+// ==================== STUDIO: LOOP, EQUALIZER, VOLUME, SLEEP TIMER & APPEARANCE ====================
+
+const PREFS_STORAGE_KEY = 'budots_studio_prefs_v1';
+
+const DEFAULT_PREFS = {
+  accent: '#1db954',
+  surface: 'obsidian',
+  density: 'comfortable',
+  radius: 'rounded',
+  glow: 'soft',
+  fontSize: '14px',
+  eqPreset: 'flat',
+  eqGains: [0, 0, 0, 0, 0],
+  bassBoost: false,
+  playbackRate: 1,
+  loopMode: 'off',
+};
+
+const SURFACE_THEMES = {
+  obsidian: { black: '#050505', surface: '#0a0c0b', elevated: '#101311', hover: '#171b18' },
+  forest: { black: '#030704', surface: '#08120c', elevated: '#0d1b12', hover: '#14261a' },
+  midnight: { black: '#05070c', surface: '#0b1019', elevated: '#111826', hover: '#192235' },
+  charcoal: { black: '#0a0a0a', surface: '#121212', elevated: '#1a1a1a', hover: '#242424' },
+};
+
+function loadStudioPrefs() {
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    if (raw) return { ...DEFAULT_PREFS, ...JSON.parse(raw) };
+  } catch {
+    // Ignore storage error
+  }
+  return { ...DEFAULT_PREFS };
+}
+
+let studioPrefs = loadStudioPrefs();
+
+function saveStudioPrefs() {
+  try {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(studioPrefs));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+function hexToRgb(hex) {
+  const clean = String(hex || '#1db954').replace('#', '');
+  const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
+  const num = parseInt(full, 16);
+  if (Number.isNaN(num)) return { r: 29, g: 185, b: 84 };
+  return { r: (num >> 16) & 255, g: (num >> 8) & 255, b: num & 255 };
+}
+
+function lightenHex(hex, amount = 22) {
+  const { r, g, b } = hexToRgb(hex);
+  const clamp = (v) => Math.max(0, Math.min(255, v));
+  return `#${[clamp(r + amount), clamp(g + amount), clamp(b + amount)]
+    .map((v) => v.toString(16).padStart(2, '0'))
+    .join('')}`;
+}
+
+function applyAppearancePrefs() {
+  const root = document.documentElement;
+  const accent = studioPrefs.accent || '#1db954';
+  const { r, g, b } = hexToRgb(accent);
+  root.style.setProperty('--accent-green', accent);
+  root.style.setProperty('--accent-green-hover', lightenHex(accent, 18));
+  root.style.setProperty('--accent-green-soft', `rgba(${r}, ${g}, ${b}, 0.15)`);
+
+  const surf = SURFACE_THEMES[studioPrefs.surface] || SURFACE_THEMES.obsidian;
+  root.style.setProperty('--bg-black', surf.black);
+  root.style.setProperty('--bg-surface', surf.surface);
+  root.style.setProperty('--bg-elevated', surf.elevated);
+  root.style.setProperty('--bg-hover', surf.hover);
+
+  document.body.classList.toggle('density-compact', studioPrefs.density === 'compact');
+  document.body.classList.toggle('radius-sharp', studioPrefs.radius === 'sharp');
+  document.body.classList.toggle('glow-off', studioPrefs.glow === 'off');
+  document.body.classList.toggle('glow-vibrant', studioPrefs.glow === 'vibrant');
+  document.body.style.fontSize = studioPrefs.fontSize || '14px';
+
+  if (els.customAccentPicker) els.customAccentPicker.value = accent;
+  els.accentSwatchGrid?.querySelectorAll('[data-accent]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.accent.toLowerCase() === accent.toLowerCase());
+  });
+  els.surfaceThemeGrid?.querySelectorAll('[data-surface]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.surface === studioPrefs.surface);
+  });
+  els.prefDensityChips?.querySelectorAll('[data-density]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.density === studioPrefs.density);
+  });
+  els.prefRadiusChips?.querySelectorAll('[data-radius]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.radius === studioPrefs.radius);
+  });
+  els.prefGlowChips?.querySelectorAll('[data-glow]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.glow === studioPrefs.glow);
+  });
+  els.prefFontChips?.querySelectorAll('[data-font]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.font === studioPrefs.fontSize);
+  });
+}
+
+// Loop Mode + A-B Section Loop
+function setLoopMode(mode, notify = false) {
+  const valid = ['off', 'all', 'one'].includes(mode) ? mode : 'off';
+  state.repeat = valid;
+  studioPrefs.loopMode = valid;
+  saveStudioPrefs();
+
+  els.btnRepeat?.classList.toggle('active', valid !== 'off');
+  els.repeatOneBadge?.classList.toggle('hidden', valid !== 'one');
+
+  const label = valid === 'off' ? 'Loop: Off' : valid === 'all' ? 'Loop: Queue' : 'Loop: Song';
+  if (els.btnRepeat) els.btnRepeat.title = label;
+  if (els.studioLoopStatus) {
+    els.studioLoopStatus.textContent = valid === 'off' ? 'Off' : valid === 'all' ? 'Looping Queue' : 'Looping Song';
+  }
+  els.studioLoopModes?.querySelectorAll('[data-loop-mode]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.loopMode === valid);
+  });
+
+  if (notify) showToast(label, valid !== 'off' ? 'success' : 'default');
+}
+
+function updateAbLoopUI(ab) {
+  if (!els.studioAbReadout) return;
+  if (ab.aMs === null && ab.bMs === null) {
+    els.studioAbReadout.textContent = 'Inactive';
+  } else if (ab.aMs !== null && ab.bMs === null) {
+    els.studioAbReadout.textContent = `A: ${formatMs(ab.aMs)} → Set B`;
+  } else {
+    els.studioAbReadout.textContent = `${formatMs(ab.aMs)} ↔ ${formatMs(ab.bMs)}`;
+  }
+}
+
+player.addEventListener('ab-loop', (e) => updateAbLoopUI(e.detail));
+
+// Equalizer & Playback Speed
+function applyEqUI() {
+  const gains = studioPrefs.eqGains || [0, 0, 0, 0, 0];
+  player.setEqGains(gains);
+  player.setBassBoost(Boolean(studioPrefs.bassBoost));
+  player.setPlaybackRate(studioPrefs.playbackRate || 1);
+
+  gains.forEach((g, i) => {
+    const slider = els.eqBandsGrid?.querySelector(`[data-eq-band="${i}"]`);
+    const label = els.eqBandsGrid?.querySelector(`[data-eq-val="${i}"]`);
+    if (slider) slider.value = String(g);
+    if (label) label.textContent = `${g > 0 ? '+' : ''}${g} dB`;
+  });
+
+  els.btnBassBoost?.classList.toggle('active', Boolean(studioPrefs.bassBoost));
+  els.eqPresetChips?.querySelectorAll('[data-eq-preset]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.eqPreset === studioPrefs.eqPreset);
+  });
+
+  const rate = Number(studioPrefs.playbackRate) || 1;
+  if (els.studioSpeedVal) els.studioSpeedVal.textContent = `${rate.toFixed(rate % 1 === 0 ? 1 : 2)}×`;
+  els.studioSpeedChips?.querySelectorAll('[data-speed]').forEach((btn) => {
+    btn.classList.toggle('active', Number(btn.dataset.speed) === rate);
+  });
+
+  updateEqEngineNote();
+}
+
+function updateEqEngineNote() {
+  if (!els.eqEngineStatus || !els.btnEqSaveOffline) return;
+  const eng = player.activeEngine;
+  if (eng === 'offline' && player.currentTrack) {
+    els.eqEngineStatus.textContent = 'Live 5-Band Web Audio EQ Active';
+    els.btnEqSaveOffline.classList.add('hidden');
+  } else if (player.currentTrack) {
+    els.eqEngineStatus.textContent = 'EQ DSP applies to Offline audio (SoundCloud iframe is sandboxed)';
+    els.btnEqSaveOffline.classList.remove('hidden');
+  } else {
+    els.eqEngineStatus.textContent = '5-Band Web Audio Equalizer';
+    els.btnEqSaveOffline.classList.add('hidden');
+  }
+}
+
+player.addEventListener('state', updateEqEngineNote);
+
+// Sleep Timer
+const sleepState = {
+  mode: 'off', // 'off' | 'minutes' | 'track'
+  endsAt: 0,
+  intervalId: null,
+};
+
+function clearSleepTimer(notify = false) {
+  if (sleepState.intervalId) clearInterval(sleepState.intervalId);
+  sleepState.mode = 'off';
+  sleepState.endsAt = 0;
+  sleepState.intervalId = null;
+
+  els.sleepTimerBadge?.classList.add('hidden');
+  if (els.studioSleepVal) els.studioSleepVal.textContent = 'Off';
+  els.studioSleepChips?.querySelectorAll('[data-sleep]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.sleep === '0');
+  });
+  if (notify) showToast('Sleep timer cancelled');
+}
+
+function setSleepTimer(value) {
+  if (sleepState.intervalId) clearInterval(sleepState.intervalId);
+  sleepState.intervalId = null;
+
+  if (value === '0' || !value) {
+    clearSleepTimer(true);
+    return;
+  }
+
+  els.studioSleepChips?.querySelectorAll('[data-sleep]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.sleep === String(value));
+  });
+
+  if (value === 'track') {
+    sleepState.mode = 'track';
+    if (els.studioSleepVal) els.studioSleepVal.textContent = 'End of Song';
+    if (els.sleepTimerBadge) {
+      els.sleepTimerBadge.textContent = '1 song';
+      els.sleepTimerBadge.classList.remove('hidden');
+    }
+    showToast('Sleep timer set: pause after current song', 'success');
+    return;
+  }
+
+  const mins = Number(value);
+  if (!Number.isFinite(mins) || mins <= 0) return;
+
+  sleepState.mode = 'minutes';
+  sleepState.endsAt = Date.now() + mins * 60 * 1000;
+
+  const tick = () => {
+    const remSec = Math.max(0, Math.ceil((sleepState.endsAt - Date.now()) / 1000));
+    const formatted = formatTime(remSec);
+    if (els.studioSleepVal) els.studioSleepVal.textContent = formatted;
+    if (els.sleepTimerBadge) {
+      els.sleepTimerBadge.textContent = formatted;
+      els.sleepTimerBadge.classList.remove('hidden');
+    }
+    if (remSec <= 0) {
+      clearSleepTimer(false);
+      player.pause();
+      showToast('Sleep timer ended — playback paused');
+    }
+  };
+
+  tick();
+  sleepState.intervalId = setInterval(tick, 1000);
+  showToast(`Sleep timer set for ${mins} minutes`, 'success');
+}
+
+// Live Equalizer Visualizer Loop (only animates while Studio Modal is open)
+let visualizerRaf = null;
+let fakePhase = 0;
+
+function startVisualizerLoop() {
+  if (visualizerRaf || !els.eqCanvas) return;
+  const ctx = els.eqCanvas.getContext('2d');
+  if (!ctx) return;
+
+  const draw = () => {
+    if (!els.studioModal || els.studioModal.classList.contains('hidden')) {
+      visualizerRaf = null;
+      return;
+    }
+
+    const w = els.eqCanvas.width;
+    const h = els.eqCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent-green').trim() || '#1db954';
+    const realBins = player.getVisualizerData();
+    const barCount = 24;
+    const gap = 5;
+    const barW = (w - gap * (barCount - 1)) / barCount;
+
+    fakePhase += player.isPlaying ? 0.11 : 0.015;
+
+    for (let i = 0; i < barCount; i += 1) {
+      let norm = 0.08;
+      if (realBins) {
+        const binIdx = Math.min(realBins.length - 1, Math.floor((i / barCount) * realBins.length));
+        norm = Math.max(0.08, realBins[binIdx] / 255);
+      } else if (player.isPlaying) {
+        const eqIdx = Math.min(4, Math.floor((i / barCount) * 5));
+        const boost = 1 + ((studioPrefs.eqGains?.[eqIdx] || 0) + (studioPrefs.bassBoost && eqIdx === 0 ? 5 : 0)) * 0.03;
+        const wave = Math.abs(Math.sin(fakePhase + i * 0.45) * Math.cos(fakePhase * 0.6 + i * 0.18));
+        norm = Math.min(0.95, Math.max(0.12, wave * 0.85 * boost));
+      }
+
+      const barH = Math.max(4, Math.round(norm * (h - 6)));
+      const x = i * (barW + gap);
+      const y = h - barH;
+
+      ctx.fillStyle = accent;
+      ctx.globalAlpha = player.isPlaying ? 0.85 : 0.3;
+      ctx.beginPath();
+      if (ctx.roundRect) {
+        ctx.roundRect(x, y, barW, barH, 3);
+      } else {
+        ctx.rect(x, y, barW, barH);
+      }
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    visualizerRaf = requestAnimationFrame(draw);
+  };
+
+  visualizerRaf = requestAnimationFrame(draw);
+}
+
+function openStudioModal(tab = 'audio') {
+  if (!els.studioModal) return;
+  els.studioModal.classList.remove('hidden');
+  setStudioTab(tab);
+  updateEqEngineNote();
+  updateVolumeUI({ volume: player.volume, muted: player.muted });
+  startVisualizerLoop();
+}
+
+function closeStudioModal() {
+  els.studioModal?.classList.add('hidden');
+  if (visualizerRaf) {
+    cancelAnimationFrame(visualizerRaf);
+    visualizerRaf = null;
+  }
+}
+
+function setStudioTab(tab) {
+  document.querySelectorAll('[data-studio-tab]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.studioTab === tab);
+  });
+  document.getElementById('studio-pane-audio')?.classList.toggle('active', tab === 'audio');
+  document.getElementById('studio-pane-appearance')?.classList.toggle('active', tab === 'appearance');
+}
+
+els.btnOpenStudio?.addEventListener('click', () => openStudioModal('audio'));
+els.btnPlayerStudio?.addEventListener('click', () => openStudioModal('audio'));
+els.btnCloseStudio?.addEventListener('click', closeStudioModal);
+els.studioModal?.addEventListener('click', (e) => {
+  if (e.target === els.studioModal) closeStudioModal();
+});
+document.querySelectorAll('[data-studio-tab]').forEach((btn) => {
+  btn.addEventListener('click', () => setStudioTab(btn.dataset.studioTab));
+});
+
+// Studio Audio Event Bindings
+els.studioVolumeRange?.addEventListener('input', (e) => {
+  player.setVolume(Number(e.target.value));
+});
+els.btnStudioMute?.addEventListener('click', () => player.toggleMute());
+
+els.studioLoopModes?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-loop-mode]');
+  if (!btn) return;
+  setLoopMode(btn.dataset.loopMode, true);
+});
+
+els.btnSetA?.addEventListener('click', () => {
+  if (!player.currentTrack) return showToast('Play a song first to set Point A');
+  player.setAbPoint('a');
+  showToast(`Loop Point A set at ${formatMs(player.abLoop.aMs)}`, 'success');
+});
+els.btnSetB?.addEventListener('click', () => {
+  if (!player.currentTrack) return showToast('Play a song first to set Point B');
+  player.setAbPoint('b');
+  if (player.abLoop.bMs !== null) {
+    showToast(`A-B Loop active: ${formatMs(player.abLoop.aMs)} ↔ ${formatMs(player.abLoop.bMs)}`, 'success');
+  } else {
+    showToast('Point B must be after Point A');
+  }
+});
+els.btnClearAb?.addEventListener('click', () => {
+  player.clearAbLoop(true);
+  showToast('Cleared A-B loop');
+});
+
+els.eqPresetChips?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-eq-preset]');
+  if (!btn) return;
+  const key = btn.dataset.eqPreset;
+  const preset = EQ_PRESETS[key];
+  if (!preset) return;
+  studioPrefs.eqPreset = key;
+  studioPrefs.eqGains = [...preset.gains];
+  saveStudioPrefs();
+  applyEqUI();
+  showToast(`EQ preset: ${preset.label}`, 'success');
+});
+
+els.eqBandsGrid?.addEventListener('input', (e) => {
+  const slider = e.target.closest('[data-eq-band]');
+  if (!slider) return;
+  const idx = Number(slider.dataset.eqBand);
+  const val = Number(slider.value);
+  studioPrefs.eqPreset = 'custom';
+  studioPrefs.eqGains[idx] = val;
+  saveStudioPrefs();
+  applyEqUI();
+});
+
+els.btnBassBoost?.addEventListener('click', () => {
+  studioPrefs.bassBoost = !studioPrefs.bassBoost;
+  saveStudioPrefs();
+  applyEqUI();
+  showToast(studioPrefs.bassBoost ? 'Bass Boost ON (+6 dB)' : 'Bass Boost OFF');
+});
+
+els.btnEqReset?.addEventListener('click', () => {
+  studioPrefs.eqPreset = 'flat';
+  studioPrefs.eqGains = [0, 0, 0, 0, 0];
+  studioPrefs.bassBoost = false;
+  saveStudioPrefs();
+  applyEqUI();
+  showToast('Equalizer reset to Flat');
+});
+
+els.btnEqSaveOffline?.addEventListener('click', () => {
+  if (player.currentTrack) {
+    downloadTrackOffline(player.currentTrack);
+  }
+});
+
+els.studioSpeedChips?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-speed]');
+  if (!btn) return;
+  studioPrefs.playbackRate = Number(btn.dataset.speed);
+  saveStudioPrefs();
+  applyEqUI();
+  showToast(`Playback speed: ${studioPrefs.playbackRate}×`);
+});
+
+els.studioSleepChips?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-sleep]');
+  if (!btn) return;
+  setSleepTimer(btn.dataset.sleep);
+});
+
+// Studio Appearance Event Bindings
+els.accentSwatchGrid?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-accent]');
+  if (!btn) return;
+  studioPrefs.accent = btn.dataset.accent;
+  saveStudioPrefs();
+  applyAppearancePrefs();
+});
+
+els.customAccentPicker?.addEventListener('input', (e) => {
+  studioPrefs.accent = e.target.value;
+  saveStudioPrefs();
+  applyAppearancePrefs();
+});
+
+els.surfaceThemeGrid?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-surface]');
+  if (!btn) return;
+  studioPrefs.surface = btn.dataset.surface;
+  saveStudioPrefs();
+  applyAppearancePrefs();
+});
+
+els.prefDensityChips?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-density]');
+  if (!btn) return;
+  studioPrefs.density = btn.dataset.density;
+  saveStudioPrefs();
+  applyAppearancePrefs();
+});
+
+els.prefRadiusChips?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-radius]');
+  if (!btn) return;
+  studioPrefs.radius = btn.dataset.radius;
+  saveStudioPrefs();
+  applyAppearancePrefs();
+});
+
+els.prefGlowChips?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-glow]');
+  if (!btn) return;
+  studioPrefs.glow = btn.dataset.glow;
+  saveStudioPrefs();
+  applyAppearancePrefs();
+});
+
+els.prefFontChips?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-font]');
+  if (!btn) return;
+  studioPrefs.fontSize = btn.dataset.font;
+  saveStudioPrefs();
+  applyAppearancePrefs();
+});
+
+els.btnResetAppearance?.addEventListener('click', () => {
+  studioPrefs = {
+    ...studioPrefs,
+    accent: DEFAULT_PREFS.accent,
+    surface: DEFAULT_PREFS.surface,
+    density: DEFAULT_PREFS.density,
+    radius: DEFAULT_PREFS.radius,
+    glow: DEFAULT_PREFS.glow,
+    fontSize: DEFAULT_PREFS.fontSize,
+  };
+  saveStudioPrefs();
+  applyAppearancePrefs();
+  showToast('Appearance reset to default Black & Green', 'success');
+});
+
+// Apply saved appearance, loop mode & EQ immediately on load
+applyAppearancePrefs();
+applyEqUI();
+setLoopMode(studioPrefs.loopMode || 'off', false);
 
 // ==================== AUTHENTICATION & BOOTSTRAP ====================
 

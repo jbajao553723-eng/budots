@@ -298,6 +298,22 @@
         </div>
 
         <div class="topbar-right">
+          <button class="studio-trigger-btn" id="btn-open-studio" title="Equalizer, Volume, Loop & Appearance">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="4" y1="21" x2="4" y2="14" />
+              <line x1="4" y1="10" x2="4" y2="3" />
+              <line x1="12" y1="21" x2="12" y2="12" />
+              <line x1="12" y1="8" x2="12" y2="3" />
+              <line x1="20" y1="21" x2="20" y2="16" />
+              <line x1="20" y1="12" x2="20" y2="3" />
+              <line x1="1" y1="14" x2="7" y2="14" />
+              <line x1="9" y1="8" x2="15" y2="8" />
+              <line x1="17" y1="16" x2="23" y2="16" />
+            </svg>
+            <span class="hidden lg:inline">Studio</span>
+            <span class="sleep-badge hidden" id="sleep-timer-badge"></span>
+          </button>
+
           <button class="install-app-pill" id="btn-install-app" title="Install Budots App or Download iOS Profile">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -485,7 +501,7 @@
               <path d="M16 6h2v12h-2zM6 18l8.5-6L6 6z" />
             </svg>
           </button>
-          <button class="icon-btn subtle hidden sm:grid" id="btn-repeat" title="Repeat: Off" aria-label="Repeat">
+          <button class="icon-btn subtle" id="btn-repeat" title="Loop: Off" aria-label="Loop track or queue">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="17 1 21 5 17 9" />
               <path d="M3 11V9a4 4 0 0 1 4-4h14" />
@@ -509,8 +525,21 @@
         </div>
       </div>
 
-      <!-- Right: Widget Toggle, Queue, Volume -->
+      <!-- Right: EQ Studio, Widget Toggle, Queue, Volume -->
       <div class="player-right">
+        <button class="icon-btn subtle" id="btn-player-studio" title="Equalizer, Volume & Appearance" aria-label="Open Audio Studio">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+            <line x1="4" y1="21" x2="4" y2="14" />
+            <line x1="4" y1="10" x2="4" y2="3" />
+            <line x1="12" y1="21" x2="12" y2="12" />
+            <line x1="12" y1="8" x2="12" y2="3" />
+            <line x1="20" y1="21" x2="20" y2="16" />
+            <line x1="20" y1="12" x2="20" y2="3" />
+            <line x1="1" y1="14" x2="7" y2="14" />
+            <line x1="9" y1="8" x2="15" y2="8" />
+            <line x1="17" y1="16" x2="23" y2="16" />
+          </svg>
+        </button>
         <button class="icon-btn subtle" id="btn-toggle-sc-panel" title="SoundCloud Player" aria-label="Toggle SoundCloud Player panel">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
             <path d="M11.56 8.87V17h8.76c1.48 0 2.68-1.2 2.68-2.68 0-1.36-1.02-2.49-2.34-2.66-.13-2.67-2.33-4.8-5.04-4.8-1.69 0-3.19.83-4.06 2.01zm-1.6 1.38c-.44 0-.8.36-.8.8V17h1.6v-5.95c0-.44-.36-.8-.8-.8zm-2.4.9c-.44 0-.8.36-.8.8V17h1.6v-5.05c0-.44-.36-.8-.8-.8zm-2.4 1.3c-.44 0-.8.36-.8.8V17h1.6v-3.75c0-.44-.36-.8-.8-.8zm-2.4 1.1c-.42 0-.76.34-.76.76v1.93c0 .42.34.76.76.76s.76-.34.76-.76v-1.93c0-.42-.34-.76-.76-.76z" />
@@ -540,6 +569,7 @@
             </div>
             <div class="range-thumb" id="volume-thumb" style="left: 80%"></div>
           </div>
+          <span class="vol-pct-label" id="volume-pct">80%</span>
         </div>
       </div>
     </footer>
@@ -717,6 +747,244 @@
             <li>Tap the <strong>Share</strong> icon in Safari's bottom bar.</li>
             <li>Scroll down and tap <strong>Add to Home Screen</strong>, then tap <strong>Add</strong>.</li>
           </ol>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Audio Studio & Appearance Customizer Modal -->
+  <div class="modal-backdrop hidden" id="studio-modal">
+    <div class="modal-dialog studio-dialog" role="dialog" aria-modal="true" aria-labelledby="studio-modal-title">
+      <div class="modal-header">
+        <div class="flex items-center gap-3">
+          <h3 id="studio-modal-title">Budots Studio</h3>
+          <div class="right-panel-tabs">
+            <button type="button" class="rp-tab active" data-studio-tab="audio">Audio &amp; EQ</button>
+            <button type="button" class="rp-tab" data-studio-tab="appearance">Appearance</button>
+          </div>
+        </div>
+        <button class="icon-btn subtle" id="btn-close-studio" aria-label="Close">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="studio-body">
+        <!-- Audio, Equalizer, Volume, Loop & Sleep Timer Pane -->
+        <div class="studio-pane active" id="studio-pane-audio">
+          <!-- Live Visualizer -->
+          <div class="visualizer-wrap mb-4">
+            <canvas id="eq-visualizer-canvas" width="460" height="72"></canvas>
+            <div class="visualizer-meta">
+              <span id="eq-engine-status">5-Band Web Audio Equalizer</span>
+              <button type="button" class="text-btn hidden" id="btn-eq-save-offline">Save track offline for full EQ</button>
+            </div>
+          </div>
+
+          <!-- Volume Control (Works on Mobile & Desktop) -->
+          <div class="studio-section">
+            <div class="studio-section-row">
+              <span class="studio-label">Volume</span>
+              <div class="flex items-center gap-2">
+                <span class="studio-value" id="studio-vol-pct">80%</span>
+                <button type="button" class="pill" id="btn-studio-mute">Mute</button>
+              </div>
+            </div>
+            <input type="range" class="studio-range" id="studio-volume-range" min="0" max="100" value="80" />
+          </div>
+
+          <!-- Loop & A-B Section Loop -->
+          <div class="studio-section">
+            <div class="studio-section-row">
+              <span class="studio-label">Loop Mode</span>
+              <span class="studio-value" id="studio-loop-status">Off</span>
+            </div>
+            <div class="studio-chip-row mb-3" id="studio-loop-modes">
+              <button type="button" class="pill active" data-loop-mode="off">Off</button>
+              <button type="button" class="pill" data-loop-mode="all">Loop Queue</button>
+              <button type="button" class="pill" data-loop-mode="one">Loop Song</button>
+            </div>
+            <div class="studio-section-row">
+              <span class="studio-label">Section Loop (A &harr; B)</span>
+              <span class="studio-value" id="studio-ab-readout">Inactive</span>
+            </div>
+            <div class="studio-chip-row">
+              <button type="button" class="pill" id="btn-set-a">Set Point A</button>
+              <button type="button" class="pill" id="btn-set-b">Set Point B</button>
+              <button type="button" class="pill" id="btn-clear-ab">Clear A-B</button>
+            </div>
+          </div>
+
+          <!-- 5-Band Equalizer -->
+          <div class="studio-section">
+            <div class="studio-section-row">
+              <span class="studio-label">5-Band Equalizer</span>
+              <div class="flex items-center gap-2">
+                <button type="button" class="pill" id="btn-bass-boost">Bass Boost</button>
+                <button type="button" class="text-btn" id="btn-eq-reset">Reset</button>
+              </div>
+            </div>
+
+            <div class="studio-chip-row mb-3" id="eq-preset-chips">
+              <button type="button" class="pill active" data-eq-preset="flat">Flat</button>
+              <button type="button" class="pill" data-eq-preset="budots">Budots Bass</button>
+              <button type="button" class="pill" data-eq-preset="club">Club / EDM</button>
+              <button type="button" class="pill" data-eq-preset="pop">Pop</button>
+              <button type="button" class="pill" data-eq-preset="vocal">Vocal</button>
+              <button type="button" class="pill" data-eq-preset="acoustic">Acoustic</button>
+              <button type="button" class="pill" data-eq-preset="latenight">Late Night</button>
+            </div>
+
+            <div class="eq-bands-grid" id="eq-bands-grid">
+              <div class="eq-band">
+                <span class="eq-db" data-eq-val="0">0 dB</span>
+                <input type="range" class="eq-slider" data-eq-band="0" min="-12" max="12" step="1" value="0" />
+                <span class="eq-freq">60 Hz</span>
+              </div>
+              <div class="eq-band">
+                <span class="eq-db" data-eq-val="1">0 dB</span>
+                <input type="range" class="eq-slider" data-eq-band="1" min="-12" max="12" step="1" value="0" />
+                <span class="eq-freq">230 Hz</span>
+              </div>
+              <div class="eq-band">
+                <span class="eq-db" data-eq-val="2">0 dB</span>
+                <input type="range" class="eq-slider" data-eq-band="2" min="-12" max="12" step="1" value="0" />
+                <span class="eq-freq">910 Hz</span>
+              </div>
+              <div class="eq-band">
+                <span class="eq-db" data-eq-val="3">0 dB</span>
+                <input type="range" class="eq-slider" data-eq-band="3" min="-12" max="12" step="1" value="0" />
+                <span class="eq-freq">3.6 kHz</span>
+              </div>
+              <div class="eq-band">
+                <span class="eq-db" data-eq-val="4">0 dB</span>
+                <input type="range" class="eq-slider" data-eq-band="4" min="-12" max="12" step="1" value="0" />
+                <span class="eq-freq">14 kHz</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Playback Speed & Sleep Timer -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div class="studio-section mb-0">
+              <div class="studio-section-row">
+                <span class="studio-label">Playback Speed</span>
+                <span class="studio-value" id="studio-speed-val">1.0&times;</span>
+              </div>
+              <div class="studio-chip-row" id="studio-speed-chips">
+                <button type="button" class="pill" data-speed="0.75">0.75&times;</button>
+                <button type="button" class="pill active" data-speed="1">1&times;</button>
+                <button type="button" class="pill" data-speed="1.25">1.25&times;</button>
+                <button type="button" class="pill" data-speed="1.5">1.5&times;</button>
+                <button type="button" class="pill" data-speed="2">2&times;</button>
+              </div>
+            </div>
+
+            <div class="studio-section mb-0">
+              <div class="studio-section-row">
+                <span class="studio-label">Sleep Timer</span>
+                <span class="studio-value" id="studio-sleep-val">Off</span>
+              </div>
+              <div class="studio-chip-row" id="studio-sleep-chips">
+                <button type="button" class="pill active" data-sleep="0">Off</button>
+                <button type="button" class="pill" data-sleep="5">5m</button>
+                <button type="button" class="pill" data-sleep="15">15m</button>
+                <button type="button" class="pill" data-sleep="30">30m</button>
+                <button type="button" class="pill" data-sleep="60">60m</button>
+                <button type="button" class="pill" data-sleep="track">End of Song</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Customizable Appearance Pane -->
+        <div class="studio-pane" id="studio-pane-appearance">
+          <!-- Accent Color -->
+          <div class="studio-section">
+            <div class="studio-section-row">
+              <span class="studio-label">Accent Color</span>
+              <label class="custom-color-label" title="Pick custom color">
+                <span>Custom</span>
+                <input type="color" id="custom-accent-picker" value="#1db954" />
+              </label>
+            </div>
+            <div class="swatch-grid" id="accent-swatch-grid">
+              <button type="button" class="color-swatch active" data-accent="#1db954" style="--swatch:#1db954;" title="Budots Green"><span>Budots</span></button>
+              <button type="button" class="color-swatch" data-accent="#84cc16" style="--swatch:#84cc16;" title="Neon Lime"><span>Lime</span></button>
+              <button type="button" class="color-swatch" data-accent="#10b981" style="--swatch:#10b981;" title="Cyber Mint"><span>Mint</span></button>
+              <button type="button" class="color-swatch" data-accent="#06b6d4" style="--swatch:#06b6d4;" title="Electric Cyan"><span>Cyan</span></button>
+              <button type="button" class="color-swatch" data-accent="#8b5cf6" style="--swatch:#8b5cf6;" title="Violet"><span>Violet</span></button>
+              <button type="button" class="color-swatch" data-accent="#f43f5e" style="--swatch:#f43f5e;" title="Crimson"><span>Crimson</span></button>
+              <button type="button" class="color-swatch" data-accent="#f59e0b" style="--swatch:#f59e0b;" title="Amber"><span>Amber</span></button>
+            </div>
+          </div>
+
+          <!-- Surface / Background Theme -->
+          <div class="studio-section">
+            <div class="studio-section-row">
+              <span class="studio-label">Background Surface</span>
+            </div>
+            <div class="surface-grid" id="surface-theme-grid">
+              <button type="button" class="surface-option active" data-surface="obsidian">
+                <span class="surface-dot" style="background:#0a0c0b;"></span>
+                <span>Pure Black</span>
+              </button>
+              <button type="button" class="surface-option" data-surface="forest">
+                <span class="surface-dot" style="background:#08140d;"></span>
+                <span>Forest Dark</span>
+              </button>
+              <button type="button" class="surface-option" data-surface="midnight">
+                <span class="surface-dot" style="background:#0c111b;"></span>
+                <span>Midnight</span>
+              </button>
+              <button type="button" class="surface-option" data-surface="charcoal">
+                <span class="surface-dot" style="background:#161616;"></span>
+                <span>Charcoal</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Layout Density, Corners, Glow & Font Scale -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div class="studio-section mb-0">
+              <div class="studio-label mb-2">Row Density</div>
+              <div class="studio-chip-row" id="pref-density-chips">
+                <button type="button" class="pill active" data-density="comfortable">Comfortable</button>
+                <button type="button" class="pill" data-density="compact">Compact</button>
+              </div>
+            </div>
+
+            <div class="studio-section mb-0">
+              <div class="studio-label mb-2">Corner Style</div>
+              <div class="studio-chip-row" id="pref-radius-chips">
+                <button type="button" class="pill active" data-radius="rounded">Rounded</button>
+                <button type="button" class="pill" data-radius="sharp">Sharp</button>
+              </div>
+            </div>
+
+            <div class="studio-section mb-0">
+              <div class="studio-label mb-2">Ambient Glow</div>
+              <div class="studio-chip-row" id="pref-glow-chips">
+                <button type="button" class="pill active" data-glow="soft">Soft</button>
+                <button type="button" class="pill" data-glow="vibrant">Vibrant</button>
+                <button type="button" class="pill" data-glow="off">Off</button>
+              </div>
+            </div>
+
+            <div class="studio-section mb-0">
+              <div class="studio-label mb-2">Text Scale</div>
+              <div class="studio-chip-row" id="pref-font-chips">
+                <button type="button" class="pill" data-font="13px">Small</button>
+                <button type="button" class="pill active" data-font="14px">Default</button>
+                <button type="button" class="pill" data-font="15.5px">Large</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="flex justify-end mt-4">
+            <button type="button" class="btn-secondary" id="btn-reset-appearance">Reset to Black &amp; Green Default</button>
+          </div>
         </div>
       </div>
     </div>

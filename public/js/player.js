@@ -12,6 +12,18 @@
 import { SoundCloudAPI } from './api.js';
 import { OfflineStore } from './offline.js';
 
+export const EQ_FREQUENCIES = [60, 230, 910, 3600, 14000];
+
+export const EQ_PRESETS = {
+  flat: { label: 'Flat', gains: [0, 0, 0, 0, 0] },
+  budots: { label: 'Budots Bass', gains: [7, 5, -1, 3, 5] },
+  club: { label: 'Club / EDM', gains: [6, 4, 0, 3, 4] },
+  pop: { label: 'Pop', gains: [-1, 2, 4, 2, -1] },
+  vocal: { label: 'Vocal', gains: [-2, 0, 4, 5, 2] },
+  acoustic: { label: 'Acoustic', gains: [3, 2, 1, 3, 2] },
+  latenight: { label: 'Late Night', gains: [4, 2, -2, 1, -3] },
+};
+
 export class SpotCloudPlayer extends EventTarget {
   constructor({ iframeId = 'sc-widget-iframe', fallbackAudioId = 'fallback-audio' } = {}) {
     super();
@@ -37,6 +49,20 @@ export class SpotCloudPlayer extends EventTarget {
     this.volume = 80; // 0..100
     this.muted = false;
     this.prevVolume = 80;
+    this.playbackRate = 1;
+
+    // A-B Loop markers (in ms)
+    this.abLoop = { aMs: null, bMs: null };
+
+    // Web Audio API Equalizer graph (attached lazily for offline/same-origin audio)
+    this.eqGains = [0, 0, 0, 0, 0];
+    this.bassBoost = false;
+    this._audioCtx = null;
+    this._mediaSource = null;
+    this._bassFilter = null;
+    this._eqFilters = [];
+    this._analyser = null;
+    this._eqAttached = false;
 
     this._requestId = 0;
     this._scEventsBound = false;
@@ -91,6 +117,7 @@ export class SpotCloudPlayer extends EventTarget {
         if (evt.relativePosition > 0 && this.positionMs > 0 && !this.durationMs) {
           this.durationMs = Math.round(this.positionMs / evt.relativePosition);
         }
+        this._checkAbLoop();
         this._emit('progress', {
           positionMs: this.positionMs,
           durationMs: this.durationMs,
@@ -165,6 +192,7 @@ export class SpotCloudPlayer extends EventTarget {
       if (this.fallbackAudio.duration && Number.isFinite(this.fallbackAudio.duration)) {
         this.durationMs = Math.round(this.fallbackAudio.duration * 1000);
       }
+      this._checkAbLoop();
       this._emit('progress', {
         positionMs: this.positionMs,
         durationMs: this.durationMs,
@@ -259,6 +287,7 @@ export class SpotCloudPlayer extends EventTarget {
     this.candidates = [];
     this.activeCandidateIndex = -1;
     this.activeSoundCloudUrl = null;
+    this.clearAbLoop(false);
 
     this._stopFallbackAudio();
     this._pauseSoundCloud();
@@ -426,9 +455,56 @@ export class SpotCloudPlayer extends EventTarget {
     return track;
   }
 
+  _ensureWebAudioEq() {
+    if (this._eqAttached || !this.fallbackAudio) return;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+
+    try {
+      this._audioCtx = new AudioCtx();
+      this._mediaSource = this._audioCtx.createMediaElementSource(this.fallbackAudio);
+
+      this._bassFilter = this._audioCtx.createBiquadFilter();
+      this._bassFilter.type = 'lowshelf';
+      this._bassFilter.frequency.value = 85;
+      this._bassFilter.gain.value = this.bassBoost ? 6 : 0;
+
+      this._eqFilters = EQ_FREQUENCIES.map((freq, i) => {
+        const f = this._audioCtx.createBiquadFilter();
+        f.type = i === 0 ? 'lowshelf' : i === EQ_FREQUENCIES.length - 1 ? 'highshelf' : 'peaking';
+        f.frequency.value = freq;
+        f.Q.value = 1.1;
+        f.gain.value = this.eqGains[i] || 0;
+        return f;
+      });
+
+      this._analyser = this._audioCtx.createAnalyser();
+      this._analyser.fftSize = 64;
+      this._analyser.smoothingTimeConstant = 0.8;
+
+      let node = this._mediaSource;
+      node.connect(this._bassFilter);
+      node = this._bassFilter;
+      for (const f of this._eqFilters) {
+        node.connect(f);
+        node = f;
+      }
+      node.connect(this._analyser);
+      this._analyser.connect(this._audioCtx.destination);
+      this._eqAttached = true;
+    } catch {
+      // Ignore if Web Audio is unavailable
+    }
+  }
+
   _playOfflineBlob(record) {
     this._pauseSoundCloud();
     this._stopFallbackAudio();
+    this._ensureWebAudioEq();
+    if (this._audioCtx && this._audioCtx.state === 'suspended') {
+      this._audioCtx.resume().catch(() => {});
+    }
+
     this.activeEngine = 'offline';
     this.activeSoundCloudUrl = record.soundcloudUrl || null;
     this.isLoading = true;
@@ -439,6 +515,7 @@ export class SpotCloudPlayer extends EventTarget {
     this._offlineObjectUrl = URL.createObjectURL(record.audioBlob);
     this.fallbackAudio.src = this._offlineObjectUrl;
     this.fallbackAudio.volume = this.muted ? 0 : this.volume / 100;
+    this.fallbackAudio.playbackRate = this.playbackRate || 1;
     this.fallbackAudio.play().catch(() => {
       this.isLoading = false;
       this._emit('state', this.getState());
@@ -460,10 +537,104 @@ export class SpotCloudPlayer extends EventTarget {
 
     this.fallbackAudio.src = track.previewUrl;
     this.fallbackAudio.volume = this.muted ? 0 : this.volume / 100;
+    this.fallbackAudio.playbackRate = this.playbackRate || 1;
     this.fallbackAudio.play().catch(() => {
       this.isLoading = false;
       this._emit('state', this.getState());
     });
+  }
+
+  restartTrack() {
+    if (!this.currentTrack) return;
+    this.positionMs = 0;
+    if (this.activeEngine === 'soundcloud' && this.widget) {
+      this.widget.seekTo(0);
+      this.widget.play();
+    } else if (
+      (this.activeEngine === 'preview' || this.activeEngine === 'offline') &&
+      this.fallbackAudio
+    ) {
+      this.fallbackAudio.currentTime = 0;
+      this.fallbackAudio.play().catch(() => {});
+    }
+    this._emit('progress', {
+      positionMs: 0,
+      durationMs: this.durationMs,
+      loadedProgress: this.loadedProgress,
+    });
+  }
+
+  setEqBand(index, gainDb) {
+    const clamped = Math.max(-12, Math.min(12, Number(gainDb) || 0));
+    this.eqGains[index] = clamped;
+    if (this._eqFilters[index]) {
+      this._eqFilters[index].gain.value = clamped;
+    }
+  }
+
+  setEqGains(gains) {
+    if (!Array.isArray(gains)) return;
+    gains.forEach((g, i) => {
+      if (i < EQ_FREQUENCIES.length) this.setEqBand(i, g);
+    });
+  }
+
+  setBassBoost(enabled) {
+    this.bassBoost = Boolean(enabled);
+    if (this._bassFilter) {
+      this._bassFilter.gain.value = this.bassBoost ? 6 : 0;
+    }
+  }
+
+  setPlaybackRate(rate) {
+    const clamped = Math.max(0.5, Math.min(2, Number(rate) || 1));
+    this.playbackRate = clamped;
+    if (this.fallbackAudio) {
+      this.fallbackAudio.playbackRate = clamped;
+    }
+  }
+
+  setAbPoint(point) {
+    if (!this.currentTrack || !this.durationMs) return this.abLoop;
+    if (point === 'a') {
+      this.abLoop.aMs = this.positionMs;
+      if (this.abLoop.bMs !== null && this.abLoop.bMs <= this.abLoop.aMs + 500) {
+        this.abLoop.bMs = null;
+      }
+    } else if (point === 'b') {
+      if (this.abLoop.aMs === null) this.abLoop.aMs = 0;
+      if (this.positionMs > this.abLoop.aMs + 500) {
+        this.abLoop.bMs = this.positionMs;
+      }
+    }
+    this._emit('ab-loop', { ...this.abLoop });
+    return this.abLoop;
+  }
+
+  clearAbLoop(emit = true) {
+    this.abLoop = { aMs: null, bMs: null };
+    if (emit) this._emit('ab-loop', { ...this.abLoop });
+  }
+
+  _checkAbLoop() {
+    if (
+      this.abLoop.aMs !== null &&
+      this.abLoop.bMs !== null &&
+      this.positionMs >= this.abLoop.bMs
+    ) {
+      if (this.durationMs > 0) {
+        this.seekToFraction(this.abLoop.aMs / this.durationMs);
+      }
+    }
+  }
+
+  getVisualizerData() {
+    if (this._analyser && this.activeEngine === 'offline' && this.isPlaying) {
+      const bins = new Uint8Array(this._analyser.frequencyBinCount);
+      this._analyser.getByteFrequencyData(bins);
+      return bins;
+    }
+    return null;
   }
 
   togglePlay() {
