@@ -124,6 +124,17 @@ export async function deezerRequest(path, params = {}) {
   return deezerJsonp(cleanPath, params);
 }
 
+export function getBackendOrigin() {
+  if (sameOriginProxyAvailable === false && window.location.origin !== FALLBACK_NODE_ORIGIN) {
+    return FALLBACK_NODE_ORIGIN;
+  }
+  return '';
+}
+
+export function buildBackendUrl(endpointPath) {
+  return `${getBackendOrigin()}${endpointPath}`;
+}
+
 async function fetchSoundCloudBackend(endpointPath) {
   // 1. Try same-origin Node server first (when served from http://localhost:3000)
   if (sameOriginProxyAvailable !== false) {
@@ -287,6 +298,14 @@ export const YouTubeAPI = {
     const res = await fetchSoundCloudBackend(`/api/youtube/search?${qs.toString()}`);
     return res || { query: q, count: 0, tracks: [] };
   },
+
+  /**
+   * Build direct audio-only M4A stream URL for background-capable HTML5 <audio> playback.
+   */
+  getStreamUrl(videoId) {
+    const qs = new URLSearchParams({ videoId: String(videoId || '') });
+    return buildBackendUrl(`/api/youtube/stream?${qs.toString()}`);
+  },
 };
 
 export const LyricsAPI = {
@@ -364,5 +383,14 @@ export const SoundCloudAPI = {
 
     // Fallback directly to SoundCloud public oEmbed endpoint
     return fetchJson(`https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(url)}`);
+  },
+
+  /**
+   * Build direct full-track SoundCloud audio stream URL for background-capable HTML5 <audio>.
+   */
+  getStreamUrl(url, { fullOnly = false } = {}) {
+    const qs = new URLSearchParams({ url: String(url || '') });
+    if (fullOnly) qs.set('fullOnly', '1');
+    return buildBackendUrl(`/api/soundcloud/stream?${qs.toString()}`);
   },
 };

@@ -533,6 +533,32 @@ function getPlaybackContextLabel(track) {
   return track?.album || 'Budots';
 }
 
+function preloadUpcomingTrack() {
+  if (!state.queue.length || state.queueIndex < 0) {
+    player.prepareNextTrack(null);
+    return;
+  }
+  if (state.repeat === 'one') {
+    player.prepareNextTrack(state.queue[state.queueIndex]);
+    return;
+  }
+  if (state.shuffle && state.queue.length > 1) {
+    // Pick a deterministic-feeling next candidate to keep warm for background swap
+    const nextIdx = (state.queueIndex + 1) % state.queue.length;
+    player.prepareNextTrack(state.queue[nextIdx]);
+    return;
+  }
+  let nextIdx = state.queueIndex + 1;
+  if (nextIdx >= state.queue.length) {
+    if (state.repeat === 'all') nextIdx = 0;
+    else {
+      player.prepareNextTrack(null);
+      return;
+    }
+  }
+  player.prepareNextTrack(state.queue[nextIdx]);
+}
+
 function playTrackFromList(tracks, startIndex = 0, { openSheet = true } = {}) {
   if (!Array.isArray(tracks) || !tracks.length) return;
   const idx = Math.max(0, Math.min(tracks.length - 1, startIndex));
@@ -542,6 +568,7 @@ function playTrackFromList(tracks, startIndex = 0, { openSheet = true } = {}) {
   state.playbackContextLabel = getPlaybackContextLabel(target);
   recordRecentTrack(target);
   player.playTrack(target);
+  preloadUpcomingTrack();
   renderQueuePanel();
   highlightPlayingRows();
   if (openSheet) {
@@ -556,6 +583,7 @@ function addToQueue(track) {
     return;
   }
   state.queue.push({ ...track });
+  preloadUpcomingTrack();
   renderQueuePanel();
   showToast(`Added "${track.title}" to queue`);
 }
@@ -577,9 +605,18 @@ function playNextTrack(fromAutoEnd = false) {
 
   let nextIdx;
   if (state.shuffle && state.queue.length > 1) {
-    do {
-      nextIdx = Math.floor(Math.random() * state.queue.length);
-    } while (nextIdx === state.queueIndex);
+    // When auto-advancing in background (screen off), prefer the preloaded track if available so swap is synchronous
+    if (fromAutoEnd && document.hidden && player._preloadedNext?.uid) {
+      const preIdx = state.queue.findIndex((t) => t.uid === player._preloadedNext.uid);
+      if (preIdx >= 0 && preIdx !== state.queueIndex) {
+        nextIdx = preIdx;
+      }
+    }
+    if (nextIdx === undefined) {
+      do {
+        nextIdx = Math.floor(Math.random() * state.queue.length);
+      } while (nextIdx === state.queueIndex);
+    }
   } else {
     nextIdx = state.queueIndex + 1;
     if (nextIdx >= state.queue.length) {
@@ -595,6 +632,7 @@ function playNextTrack(fromAutoEnd = false) {
   const track = state.queue[nextIdx];
   recordRecentTrack(track);
   player.playTrack(track);
+  preloadUpcomingTrack();
   renderQueuePanel();
   highlightPlayingRows();
 }
@@ -614,9 +652,16 @@ function playPrevTrack() {
   const track = state.queue[prevIdx];
   recordRecentTrack(track);
   player.playTrack(track);
+  preloadUpcomingTrack();
   renderQueuePanel();
   highlightPlayingRows();
 }
+
+// Wire lock-screen & headphone Media Session next/prev controls
+player.setMediaSessionHandlers({
+  onNext: () => playNextTrack(false),
+  onPrev: () => playPrevTrack(),
+});
 
 function highlightPlayingRows() {
   const currentUid = player.currentTrack?.uid;
@@ -706,6 +751,7 @@ function updatePlayerUI(pState) {
   const {
     track,
     activeEngine,
+    activeStreamKind,
     activeYouTubeUrl,
     activeSoundCloudUrl,
     candidates,
@@ -715,7 +761,7 @@ function updatePlayerUI(pState) {
     durationMs,
   } = pState;
 
-  // Keep the mini YouTube video frame visible in the bottom player bar per YouTube ToS whenever YouTube is active
+  // Keep the mini YouTube video frame visible only when YouTube IFrame fallback is active
   const showYtMini = Boolean(track && activeEngine === 'youtube');
   els.ytMiniWrap?.classList.toggle('hidden', !showYtMini);
   els.playerArtWrap?.classList.toggle('hidden', showYtMini);
@@ -730,13 +776,19 @@ function updatePlayerUI(pState) {
   // Topbar Engine Pill
   els.scStatusDot.classList.toggle(
     'playing',
-    isPlaying && (activeEngine === 'youtube' || activeEngine === 'soundcloud' || activeEngine === 'offline')
+    isPlaying &&
+      (activeEngine === 'stream' ||
+        activeEngine === 'youtube' ||
+        activeEngine === 'soundcloud' ||
+        activeEngine === 'offline')
   );
   els.scStatusDot.classList.toggle('preview', activeEngine === 'preview');
   if (isLoading) {
     els.scStatusLabel.textContent = 'Loading...';
   } else if (track && activeEngine === 'offline') {
-    els.scStatusLabel.textContent = isPlaying ? 'Offline Playing' : 'Offline Ready';
+    els.scStatusLabel.textContent = isPlaying ? 'Offline · BG Ready' : 'Offline Ready';
+  } else if (track && activeEngine === 'stream') {
+    els.scStatusLabel.textContent = isPlaying ? 'Background Audio' : 'Audio Paused';
   } else if (track && activeEngine === 'youtube') {
     els.scStatusLabel.textContent = isPlaying ? 'YouTube Playing' : 'YouTube Paused';
   } else if (track && activeEngine === 'soundcloud') {
@@ -744,7 +796,7 @@ function updatePlayerUI(pState) {
   } else if (track && activeEngine === 'preview') {
     els.scStatusLabel.textContent = 'Deezer 30s Preview';
   } else {
-    els.scStatusLabel.textContent = 'YouTube Player';
+    els.scStatusLabel.textContent = 'Background Audio';
   }
 
   if (track) {
@@ -759,13 +811,15 @@ function updatePlayerUI(pState) {
       const isDl = state.downloadingUids.has(track.uid);
       els.btnPlayerDownload.classList.toggle('downloaded', isOff);
       els.btnPlayerDownload.classList.toggle('downloading', isDl);
-      els.btnPlayerDownload.title = isOff ? 'Saved Offline (click to export MP3)' : 'Download for Offline';
+      els.btnPlayerDownload.title = isOff ? 'Saved Offline (click to export audio)' : 'Download Full Song Offline';
     }
 
     els.playerSourceTag.classList.remove('hidden');
     els.playerSourceTag.classList.remove('preview', 'yt');
     if (activeEngine === 'offline') {
       els.playerSourceTag.textContent = 'OFFLINE';
+    } else if (activeEngine === 'stream') {
+      els.playerSourceTag.textContent = 'BG AUDIO';
     } else if (activeEngine === 'youtube') {
       els.playerSourceTag.textContent = 'YT';
       els.playerSourceTag.classList.add('yt');
@@ -796,20 +850,35 @@ function updatePlayerUI(pState) {
     els.npDbBadge.textContent = track.source === 'deezer' ? 'Deezer' : 'SoundCloud';
     els.npEngineBadge.textContent =
       activeEngine === 'offline'
-        ? 'Offline Storage'
-        : activeEngine === 'youtube'
-          ? 'YouTube IFrame'
-          : activeEngine === 'soundcloud'
-            ? 'SC.Widget'
-            : '30s Preview';
+        ? 'Offline · BG Ready'
+        : activeEngine === 'stream'
+          ? activeStreamKind === 'soundcloud'
+            ? 'Full Audio · SC'
+            : 'Full Audio · BG'
+          : activeEngine === 'youtube'
+            ? 'YouTube IFrame'
+            : activeEngine === 'soundcloud'
+              ? 'SC.Widget'
+              : '30s Preview';
 
     if (activeEngine === 'offline') {
       els.scOpenExternal.classList.add('hidden');
-      els.scWidgetHint.textContent = 'Playing locally from IndexedDB offline storage (works with no internet).';
+      els.scWidgetHint.textContent =
+        'Playing locally from IndexedDB offline storage (works with screen off & zero internet).';
+    } else if (activeEngine === 'stream') {
+      const extHref = activeYouTubeUrl || activeSoundCloudUrl;
+      if (extHref) {
+        els.scOpenExternal.href = extHref;
+        els.scOpenExternal.classList.remove('hidden');
+      } else {
+        els.scOpenExternal.classList.add('hidden');
+      }
+      els.scWidgetHint.textContent =
+        'Streaming full audio via native HTML5 Audio + Media Session (keeps playing with phone locked/screen off).';
     } else if (activeEngine === 'youtube' && activeYouTubeUrl) {
       els.scOpenExternal.href = activeYouTubeUrl;
       els.scOpenExternal.classList.remove('hidden');
-      els.scWidgetHint.innerHTML = `Streaming full track via <code>YT.Player</code> (mini video visible in bottom player bar).`;
+      els.scWidgetHint.innerHTML = `Streaming full track via <code>YT.Player</code> fallback.`;
     } else if (activeSoundCloudUrl) {
       els.scOpenExternal.href = activeSoundCloudUrl;
       els.scOpenExternal.classList.remove('hidden');
@@ -2175,6 +2244,7 @@ async function renderDownloadsView() {
   await refreshOfflineTracks();
 
   const tracks = state.offlineTracks;
+  const previewOnlyTracks = tracks.filter((t) => t.isFullTrack === false);
   const totalBytes = tracks.reduce((sum, t) => sum + (t.sizeBytes || 0), 0);
   const netStatus = navigator.onLine ? 'Online · Offline Ready' : 'Offline Mode Active';
 
@@ -2190,10 +2260,11 @@ async function renderDownloadsView() {
       <div class="detail-meta">
         <div class="detail-type">${netStatus}</div>
         <h1 class="detail-title">Offline Downloads</h1>
-        <p class="detail-desc">Saved locally in your browser so you can listen anytime with zero internet, or export tracks as MP3 files.</p>
+        <p class="detail-desc">Full-length songs saved locally in your browser so you can listen anytime with zero internet or with your phone screen off, or export audio files.</p>
         <div class="detail-stats">
           <strong>${tracks.length} ${tracks.length === 1 ? 'song' : 'songs'}</strong>
           ${totalBytes ? `&middot; <span>${formatBytes(totalBytes)} stored</span>` : ''}
+          ${previewOnlyTracks.length ? `&middot; <span>${previewOnlyTracks.length} old 30s preview${previewOnlyTracks.length === 1 ? '' : 's'}</span>` : ''}
         </div>
       </div>
     </div>
@@ -2205,6 +2276,7 @@ async function renderDownloadsView() {
       ${
         tracks.length
           ? `<button class="outline-btn" id="btn-offline-shuffle">Shuffle</button>
+             ${previewOnlyTracks.length ? `<button class="outline-btn" id="btn-offline-upgrade">Upgrade Previews to Full (${previewOnlyTracks.length})</button>` : ''}
              <button class="outline-btn" id="btn-offline-zip">Download All (.zip)</button>
              <button class="outline-btn danger" id="btn-offline-clear">Clear Downloads</button>`
           : ''
@@ -2216,7 +2288,7 @@ async function renderDownloadsView() {
         ? renderTrackTableHtml(tracks, 'offline-downloads')
         : `<div class="empty-state">
              <h3>No offline songs yet</h3>
-             <p>Tap the download icon on any track to save it for offline playback.</p>
+             <p>Tap the download icon on any track to save the full song for offline &amp; screen-off playback.</p>
            </div>`
     }
   `;
@@ -2227,6 +2299,26 @@ async function renderDownloadsView() {
     state.shuffle = true;
     els.btnShuffle.classList.add('active');
     playTrackFromList(tracks, Math.floor(Math.random() * tracks.length));
+  });
+  document.getElementById('btn-offline-upgrade')?.addEventListener('click', async () => {
+    showToast(`Upgrading ${previewOnlyTracks.length} preview(s) to full songs...`);
+    let upgraded = 0;
+    for (const t of previewOnlyTracks) {
+      try {
+        const res = await OfflineStore.downloadTrack(t);
+        if (res.isFullTrack) upgraded += 1;
+      } catch {
+        // Continue
+      }
+    }
+    await refreshOfflineTracks();
+    showToast(
+      upgraded > 0
+        ? `Upgraded ${upgraded} track${upgraded === 1 ? '' : 's'} to full songs!`
+        : 'Could not upgrade previews. Make sure the local Budots server is running.',
+      upgraded > 0 ? 'success' : 'error'
+    );
+    renderDownloadsView();
   });
   document.getElementById('btn-offline-zip')?.addEventListener('click', (e) => {
     handlePlaylistZipDownload('Budots Offline Songs', tracks, e.currentTarget);
@@ -2859,21 +2951,36 @@ function refreshVisibleDownloadButtons() {
 async function downloadTrackOffline(track) {
   if (!track || !track.uid) return;
   if (state.downloadingUids.has(track.uid)) return;
-  if (state.offlineUids.has(track.uid)) {
-    showToast(`"${track.title}" is already saved offline`, 'success');
+  const existing = state.offlineTracks.find((t) => t.uid === track.uid);
+  if (existing && existing.isFullTrack !== false) {
+    showToast(`"${track.title}" is already saved offline (full song)`, 'success');
     return;
   }
 
   state.downloadingUids.add(track.uid);
   refreshVisibleDownloadButtons();
   updatePlayerUI(player.getState());
-  showToast(`Downloading "${track.title}"...`);
+  showToast(`Downloading full song "${track.title}"...`);
 
   try {
-    const savedTrack = await OfflineStore.downloadTrack(track);
+    const isCurrent = player.currentTrack?.uid === track.uid;
+    const savedTrack = await OfflineStore.downloadTrack(track, {
+      activeVideoId: isCurrent ? player.activeVideoId : null,
+      activeSoundCloudUrl: isCurrent ? player.activeSoundCloudUrl : null,
+    });
     state.downloadingUids.delete(track.uid);
     await refreshOfflineTracks();
-    showToast(`Saved "${track.title}" offline (${formatBytes(savedTrack.sizeBytes)})`, 'success');
+    if (savedTrack.isFullTrack) {
+      showToast(
+        `Saved full song "${track.title}" offline (${formatBytes(savedTrack.sizeBytes)})`,
+        'success'
+      );
+    } else {
+      showToast(
+        `Saved 30s preview of "${track.title}" (run local server for full song download)`,
+        'default'
+      );
+    }
     if (state.currentRoute.name === 'downloads') {
       renderDownloadsView();
     }
@@ -3529,14 +3636,17 @@ function applyEqUI() {
 function updateEqEngineNote() {
   if (!els.eqEngineStatus || !els.btnEqSaveOffline) return;
   const eng = player.activeEngine;
-  if (eng === 'offline' && player.currentTrack) {
-    els.eqEngineStatus.textContent = 'Live 5-Band Web Audio EQ Active';
+  if ((eng === 'offline' || eng === 'stream') && player.currentTrack) {
+    els.eqEngineStatus.textContent =
+      eng === 'offline'
+        ? 'Live 5-Band Web Audio EQ · Offline Background Audio'
+        : 'Live 5-Band Web Audio EQ · Full Background Stream';
     els.btnEqSaveOffline.classList.add('hidden');
   } else if (player.currentTrack) {
     els.eqEngineStatus.textContent =
       eng === 'youtube'
-        ? 'EQ DSP applies to Offline audio (YouTube iframe is sandboxed)'
-        : 'EQ DSP applies to Offline audio (SoundCloud iframe is sandboxed)';
+        ? 'EQ DSP applies to Offline/Direct audio (YouTube iframe is sandboxed)'
+        : 'EQ DSP applies to Offline/Direct audio (SoundCloud iframe is sandboxed)';
     els.btnEqSaveOffline.classList.remove('hidden');
   } else {
     els.eqEngineStatus.textContent = '5-Band Web Audio Equalizer';
@@ -4159,8 +4269,9 @@ function syncFullScreenPlayerUI(pState) {
 
   // Active engine label (green device pill)
   if (els.fsDeviceLabel) {
-    if (activeEngine === 'offline') els.fsDeviceLabel.textContent = 'Offline Storage · EQ Active';
-    else if (activeEngine === 'youtube') els.fsDeviceLabel.textContent = 'YouTube IFrame Player';
+    if (activeEngine === 'offline') els.fsDeviceLabel.textContent = 'Offline Storage · Background Ready';
+    else if (activeEngine === 'stream') els.fsDeviceLabel.textContent = 'Full Audio · Background Ready';
+    else if (activeEngine === 'youtube') els.fsDeviceLabel.textContent = 'YouTube IFrame Fallback';
     else if (activeEngine === 'soundcloud') els.fsDeviceLabel.textContent = 'SoundCloud Widget';
     else els.fsDeviceLabel.textContent = 'Deezer 30s Preview';
   }

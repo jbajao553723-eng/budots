@@ -37,6 +37,12 @@ const YT_CACHE_TTL_MS = 60 * 60 * 1000;
 const lyricsCache = new Map();
 const LYRICS_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
 
+// In-memory LRU cache for extracted full-length audio buffers (fast Range seeking + instant offline save)
+const audioStreamCache = new Map();
+const audioInFlight = new Map();
+const AUDIO_CACHE_TTL_MS = 30 * 60 * 1000;
+const AUDIO_CACHE_MAX_ITEMS = 12;
+
 let cachedScClientId = null;
 let scClientIdFetchedAt = 0;
 const SC_CLIENT_ID_TTL_MS = 6 * 60 * 60 * 1000;
@@ -909,11 +915,542 @@ function isAllowedAudioHost(hostname) {
     host.endsWith('dzcdn.net') ||
     host.endsWith('deezer.com') ||
     host.endsWith('sndcdn.com') ||
-    host.endsWith('soundcloud.com')
+    host.endsWith('soundcloud.com') ||
+    host.endsWith('soundcloud.cloud')
   );
 }
 
-async function streamRemoteAudio(audioUrl, res, { download = false, filename = 'track' } = {}) {
+// ==================== PURE-JS MP4 -> AUDIO-ONLY M4A EXTRACTOR ====================
+// Strips the H.264 video track from a standard MP4 (such as YouTube itag 18) and
+// compacts mdat to ONLY the AAC audio chunks, producing a pure audio/mp4 (.m4a)
+// file (~70% smaller) that plays natively in iOS/Android background & lock screen.
+
+function parseMp4Boxes(buf, start, end) {
+  const boxes = [];
+  let pos = start;
+  while (pos + 8 <= end) {
+    let size = buf.readUInt32BE(pos);
+    const type = buf.toString('ascii', pos + 4, pos + 8);
+    let hdr = 8;
+    if (size === 1) {
+      if (pos + 16 > end) break;
+      size = Number(buf.readBigUInt64BE(pos + 8));
+      hdr = 16;
+    } else if (size === 0) {
+      size = end - pos;
+    }
+    if (size < hdr || pos + size > end) break;
+    boxes.push({ type, start: pos, dataStart: pos + hdr, end: pos + size, size, hdr });
+    pos += size;
+  }
+  return boxes;
+}
+
+function extractAudioOnlyM4a(mp4Buf) {
+  try {
+    if (!Buffer.isBuffer(mp4Buf) || mp4Buf.length < 64) return mp4Buf;
+    const topBoxes = parseMp4Boxes(mp4Buf, 0, mp4Buf.length);
+    const moov = topBoxes.find((b) => b.type === 'moov');
+    if (!moov) return mp4Buf;
+
+    const moovKids = parseMp4Boxes(mp4Buf, moov.dataStart, moov.end);
+    let sounTrak = null;
+    const keptMoovKids = [];
+
+    for (const kid of moovKids) {
+      if (kid.type !== 'trak') {
+        keptMoovKids.push(kid);
+        continue;
+      }
+      const tkKids = parseMp4Boxes(mp4Buf, kid.dataStart, kid.end);
+      const mdia = tkKids.find((b) => b.type === 'mdia');
+      if (!mdia) continue;
+      const mdiaKids = parseMp4Boxes(mp4Buf, mdia.dataStart, mdia.end);
+      const hdlr = mdiaKids.find((b) => b.type === 'hdlr');
+      if (!hdlr || hdlr.dataStart + 12 > hdlr.end) continue;
+      const handler = mp4Buf.toString('ascii', hdlr.dataStart + 8, hdlr.dataStart + 12);
+      if (handler === 'soun' && !sounTrak) {
+        sounTrak = { box: kid, mdiaKids };
+        keptMoovKids.push(kid);
+      }
+    }
+
+    if (!sounTrak) return mp4Buf;
+
+    const minf = sounTrak.mdiaKids.find((b) => b.type === 'minf');
+    if (!minf) return mp4Buf;
+    const minfKids = parseMp4Boxes(mp4Buf, minf.dataStart, minf.end);
+    const stbl = minfKids.find((b) => b.type === 'stbl');
+    if (!stbl) return mp4Buf;
+    const stblKids = parseMp4Boxes(mp4Buf, stbl.dataStart, stbl.end);
+
+    const stsc = stblKids.find((b) => b.type === 'stsc');
+    const stsz = stblKids.find((b) => b.type === 'stsz');
+    const stco = stblKids.find((b) => b.type === 'stco');
+    const co64 = stblKids.find((b) => b.type === 'co64');
+    const offsetBox = stco || co64;
+    if (!stsc || !stsz || !offsetBox) return mp4Buf;
+
+    // Parse stsc (sample-to-chunk)
+    const stscCount = mp4Buf.readUInt32BE(stsc.dataStart + 4);
+    const stscEntries = [];
+    for (let i = 0; i < stscCount; i += 1) {
+      const p = stsc.dataStart + 8 + i * 12;
+      if (p + 12 > stsc.end) return mp4Buf;
+      stscEntries.push({
+        firstChunk: mp4Buf.readUInt32BE(p),
+        samplesPerChunk: mp4Buf.readUInt32BE(p + 4),
+      });
+    }
+
+    // Parse stsz (sample sizes)
+    const uniformSampleSize = mp4Buf.readUInt32BE(stsz.dataStart + 4);
+    const sampleCount = mp4Buf.readUInt32BE(stsz.dataStart + 8);
+    const sampleSizes = new Uint32Array(sampleCount);
+    if (uniformSampleSize > 0) {
+      sampleSizes.fill(uniformSampleSize);
+    } else {
+      for (let i = 0; i < sampleCount; i += 1) {
+        const p = stsz.dataStart + 12 + i * 4;
+        if (p + 4 > stsz.end) return mp4Buf;
+        sampleSizes[i] = mp4Buf.readUInt32BE(p);
+      }
+    }
+
+    // Parse stco / co64 (chunk offsets)
+    const is64 = offsetBox.type === 'co64';
+    const chunkCount = mp4Buf.readUInt32BE(offsetBox.dataStart + 4);
+    const oldOffsets = new Array(chunkCount);
+    for (let i = 0; i < chunkCount; i += 1) {
+      const p = offsetBox.dataStart + 8 + i * (is64 ? 8 : 4);
+      if (p + (is64 ? 8 : 4) > offsetBox.end) return mp4Buf;
+      oldOffsets[i] = is64 ? Number(mp4Buf.readBigUInt64BE(p)) : mp4Buf.readUInt32BE(p);
+    }
+
+    // Collect only audio chunk slices from mdat
+    const audioChunks = [];
+    let sampleCursor = 0;
+    let stscIdx = 0;
+    let totalAudioBytes = 0;
+
+    for (let c = 0; c < chunkCount; c += 1) {
+      const chunkNum1 = c + 1;
+      while (stscIdx + 1 < stscEntries.length && stscEntries[stscIdx + 1].firstChunk <= chunkNum1) {
+        stscIdx += 1;
+      }
+      const spc = stscEntries[stscIdx]?.samplesPerChunk || 0;
+      let chunkLen = 0;
+      for (let s = 0; s < spc && sampleCursor < sampleCount; s += 1) {
+        chunkLen += sampleSizes[sampleCursor++];
+      }
+      const off = oldOffsets[c];
+      if (off < 0 || off + chunkLen > mp4Buf.length) return mp4Buf;
+      audioChunks.push(mp4Buf.subarray(off, off + chunkLen));
+      totalAudioBytes += chunkLen;
+    }
+
+    if (totalAudioBytes < 4096) return mp4Buf;
+
+    // Build clean M4A ftyp box (28 bytes: 'M4A ', minor 0, brands 'M4A ', 'mp42', 'isom')
+    const ftypBuf = Buffer.alloc(28);
+    ftypBuf.writeUInt32BE(28, 0);
+    ftypBuf.write('ftypM4A ', 4, 'ascii');
+    ftypBuf.writeUInt32BE(0, 12);
+    ftypBuf.write('M4A mp42isom', 16, 'ascii');
+
+    // Compute new moov size (all kept children keep exact byte lengths; only stco entries change in-place)
+    let moovBodySize = 0;
+    for (const kid of keptMoovKids) moovBodySize += kid.size;
+    const newMoovSize = 8 + moovBodySize;
+    const mdatHeaderSize = 8;
+    const newMdatDataStart = ftypBuf.length + newMoovSize + mdatHeaderSize;
+
+    // Clone soun trak and rewrite stco/co64 offsets to point inside our compacted mdat
+    const sounCopy = Buffer.from(mp4Buf.subarray(sounTrak.box.start, sounTrak.box.end));
+    const relOffsetEntriesStart = offsetBox.dataStart + 8 - sounTrak.box.start;
+    let cursor = newMdatDataStart;
+    for (let c = 0; c < chunkCount; c += 1) {
+      const p = relOffsetEntriesStart + c * (is64 ? 8 : 4);
+      if (is64) {
+        sounCopy.writeBigUInt64BE(BigInt(cursor), p);
+      } else {
+        sounCopy.writeUInt32BE(cursor >>> 0, p);
+      }
+      cursor += audioChunks[c].length;
+    }
+
+    const moovHeader = Buffer.alloc(8);
+    moovHeader.writeUInt32BE(newMoovSize, 0);
+    moovHeader.write('moov', 4, 'ascii');
+
+    const moovParts = [moovHeader];
+    for (const kid of keptMoovKids) {
+      if (kid === sounTrak.box) {
+        moovParts.push(sounCopy);
+      } else {
+        moovParts.push(mp4Buf.subarray(kid.start, kid.end));
+      }
+    }
+
+    const mdatHeader = Buffer.alloc(8);
+    mdatHeader.writeUInt32BE(mdatHeaderSize + totalAudioBytes, 0);
+    mdatHeader.write('mdat', 4, 'ascii');
+
+    return Buffer.concat([ftypBuf, ...moovParts, mdatHeader, ...audioChunks]);
+  } catch (err) {
+    console.warn('[M4A extract fallback to raw MP4]', err.message);
+    return mp4Buf;
+  }
+}
+
+function sendAudioBuffer(req, res, audioObj, { download = false, filename = 'budots-track' } = {}) {
+  const {
+    buffer,
+    contentType = 'audio/mp4',
+    ext = 'm4a',
+    durationSec = 0,
+    isFull = true,
+    source = 'stream',
+  } = audioObj;
+
+  const total = buffer.length;
+  const baseHeaders = {
+    'Content-Type': contentType,
+    'Accept-Ranges': 'bytes',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Expose-Headers':
+      'Content-Length, Content-Range, Accept-Ranges, X-Budots-Audio-Full, X-Budots-Audio-Ext, X-Budots-Duration-Sec, X-Budots-Audio-Source',
+    'Cache-Control': 'public, max-age=1800',
+    'X-Budots-Audio-Full': isFull ? '1' : '0',
+    'X-Budots-Audio-Ext': ext,
+    'X-Budots-Duration-Sec': String(Math.round(durationSec || 0)),
+    'X-Budots-Audio-Source': source,
+  };
+
+  if (download) {
+    baseHeaders['Content-Disposition'] = `attachment; filename="${sanitizeFilename(filename)}.${ext}"`;
+  }
+
+  const rangeHeader = req?.headers?.range;
+  if (rangeHeader && !download) {
+    const match = String(rangeHeader).match(/^bytes=(\d*)-(\d*)$/);
+    if (match) {
+      let start = match[1] === '' ? null : Number(match[1]);
+      let end = match[2] === '' ? null : Number(match[2]);
+
+      if (start === null && end !== null) {
+        // Suffix byte range: last N bytes
+        start = Math.max(0, total - end);
+        end = total - 1;
+      } else {
+        if (start === null) start = 0;
+        if (end === null || end >= total) end = total - 1;
+      }
+
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || start > end) {
+        res.writeHead(416, {
+          ...baseHeaders,
+          'Content-Range': `bytes */${total}`,
+        });
+        return res.end();
+      }
+
+      const chunk = buffer.subarray(start, end + 1);
+      res.writeHead(206, {
+        ...baseHeaders,
+        'Content-Range': `bytes ${start}-${end}/${total}`,
+        'Content-Length': chunk.length,
+      });
+      return res.end(req.method === 'HEAD' ? undefined : chunk);
+    }
+  }
+
+  res.writeHead(200, {
+    ...baseHeaders,
+    'Content-Length': total,
+  });
+  return res.end(req.method === 'HEAD' ? undefined : buffer);
+}
+
+async function getOrFetchCachedAudio(cacheKey, fetcher) {
+  const cached = getCache(audioStreamCache, cacheKey, AUDIO_CACHE_TTL_MS);
+  if (cached) return cached;
+
+  if (audioInFlight.has(cacheKey)) {
+    return audioInFlight.get(cacheKey);
+  }
+
+  const promise = (async () => {
+    try {
+      const result = await fetcher();
+      if (result && result.buffer && result.buffer.length > 4096) {
+        setCache(audioStreamCache, cacheKey, result, AUDIO_CACHE_MAX_ITEMS);
+      }
+      return result;
+    } finally {
+      audioInFlight.delete(cacheKey);
+    }
+  })();
+
+  audioInFlight.set(cacheKey, promise);
+  return promise;
+}
+
+async function fetchYouTubeAudioBuffer(videoId) {
+  const ytAndroidUa = 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip';
+  const playerRes = await fetchWithTimeout(
+    'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': ytAndroidUa,
+      },
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: 'ANDROID',
+            clientVersion: '20.10.38',
+            androidSdkVersion: 34,
+            hl: 'en',
+            gl: 'US',
+          },
+        },
+        videoId,
+        contentCheckOk: true,
+        racyCheckOk: true,
+      }),
+    },
+    12000
+  );
+
+  if (!playerRes.ok) {
+    throw new Error(`YouTube player API returned ${playerRes.status}`);
+  }
+
+  const data = await playerRes.json();
+  if (data?.playabilityStatus?.status !== 'OK') {
+    throw new Error(data?.playabilityStatus?.reason || 'YouTube track not playable');
+  }
+
+  const durationSec = Number(data?.videoDetails?.lengthSeconds) || 0;
+  const formats = Array.isArray(data?.streamingData?.formats) ? data.streamingData.formats : [];
+  const mp4Format =
+    formats.find((f) => f?.url && Number(f.itag) === 18) ||
+    formats.find((f) => f?.url && String(f.mimeType || '').includes('mp4')) ||
+    formats.find((f) => f?.url);
+
+  if (!mp4Format || !mp4Format.url) {
+    throw new Error('No direct YouTube stream format available for this video');
+  }
+
+  const mediaRes = await fetchWithTimeout(
+    mp4Format.url,
+    { headers: { 'User-Agent': ytAndroidUa } },
+    45000
+  );
+  if (!mediaRes.ok) {
+    throw new Error(`YouTube media fetch returned ${mediaRes.status}`);
+  }
+
+  const rawBuf = Buffer.from(await mediaRes.arrayBuffer());
+  if (rawBuf.length < 4096) {
+    throw new Error('YouTube media payload was empty');
+  }
+
+  const m4aBuf = extractAudioOnlyM4a(rawBuf);
+  const extractedM4a = m4aBuf !== rawBuf;
+
+  return {
+    buffer: m4aBuf,
+    contentType: 'audio/mp4',
+    ext: 'm4a',
+    durationSec,
+    isFull: true,
+    source: extractedM4a ? 'youtube-m4a' : 'youtube-mp4',
+  };
+}
+
+async function handleYouTubeStream(reqUrl, req, res) {
+  const videoId = String(reqUrl.searchParams.get('videoId') || '').trim();
+  const download = reqUrl.searchParams.get('download') === '1';
+  const filename = reqUrl.searchParams.get('filename') || 'budots-track';
+
+  if (!videoId || !/^[a-zA-Z0-9_-]{6,20}$/.test(videoId)) {
+    return sendJson(res, 400, { error: 'Invalid or missing YouTube videoId' });
+  }
+
+  try {
+    const audioObj = await getOrFetchCachedAudio(`yt:${videoId}`, () =>
+      fetchYouTubeAudioBuffer(videoId)
+    );
+    return sendAudioBuffer(req, res, audioObj, { download, filename });
+  } catch (err) {
+    return sendJson(res, 502, { error: `YouTube audio stream error: ${err.message}` });
+  }
+}
+
+async function downloadInBatches(urls, batchSize = 8) {
+  const results = new Array(urls.length);
+  for (let i = 0; i < urls.length; i += batchSize) {
+    const slice = urls.slice(i, i + batchSize);
+    const batchBufs = await Promise.all(
+      slice.map(async (u) => {
+        const r = await fetchWithTimeout(u, {}, 15000);
+        if (!r.ok) throw new Error(`Segment returned ${r.status}`);
+        return Buffer.from(await r.arrayBuffer());
+      })
+    );
+    for (let j = 0; j < batchBufs.length; j += 1) {
+      results[i + j] = batchBufs[j];
+    }
+  }
+  return Buffer.concat(results);
+}
+
+async function fetchSoundCloudAudioBuffer(scUrl, { fullOnly = false } = {}) {
+  let clientId = await getSoundCloudClientId(false);
+  const resolveTrack = async (cid) => {
+    const apiUrl = `https://api-v2.soundcloud.com/resolve?url=${encodeURIComponent(scUrl)}&client_id=${encodeURIComponent(cid)}`;
+    return fetchWithTimeout(apiUrl, { headers: { Accept: 'application/json' } }, 10000);
+  };
+
+  let trackRes = await resolveTrack(clientId);
+  if (trackRes.status === 401 || trackRes.status === 403) {
+    clientId = await getSoundCloudClientId(true);
+    trackRes = await resolveTrack(clientId);
+  }
+
+  if (!trackRes.ok) {
+    const err = new Error('Could not resolve SoundCloud track');
+    err.statusCode = trackRes.status;
+    throw err;
+  }
+
+  const trackData = await trackRes.json();
+  const durationMs = Number(trackData?.duration) || 0;
+  const fullDurationMs = Number(trackData?.full_duration) || durationMs;
+  const isSnip =
+    trackData?.policy === 'SNIP' ||
+    (durationMs > 0 && durationMs <= 35000 && fullDurationMs > 60000);
+
+  if (fullOnly && isSnip) {
+    const err = new Error('SoundCloud track is a 30-second Go+ preview (SNIP)');
+    err.statusCode = 422;
+    throw err;
+  }
+
+  const transcodings = Array.isArray(trackData?.media?.transcodings)
+    ? trackData.media.transcodings
+    : [];
+  const trackAuth = trackData?.track_authorization
+    ? `&track_authorization=${encodeURIComponent(trackData.track_authorization)}`
+    : '';
+
+  // Priority:
+  // 1. Progressive MP3 (single direct file)
+  // 2. HLS fMP4 AAC (aac_160k -> aac_96k -> any audio/mp4 hls): init.mp4 + data*.m4s -> pure playable M4A
+  // 3. HLS MP3 (audio/mpeg segments concatenated)
+  const ordered = [
+    ...transcodings.filter((t) => t?.format?.protocol === 'progressive' && t?.url),
+    ...transcodings.filter(
+      (t) =>
+        t?.format?.protocol === 'hls' &&
+        t?.url &&
+        String(t?.format?.mime_type || '').includes('mp4') &&
+        t?.preset === 'aac_160k'
+    ),
+    ...transcodings.filter(
+      (t) =>
+        t?.format?.protocol === 'hls' &&
+        t?.url &&
+        String(t?.format?.mime_type || '').includes('mp4') &&
+        t?.preset !== 'aac_160k'
+    ),
+    ...transcodings.filter(
+      (t) =>
+        t?.format?.protocol === 'hls' &&
+        t?.url &&
+        (String(t?.format?.mime_type || '').includes('audio/mpeg') ||
+          String(t?.preset || '').includes('mp3'))
+    ),
+  ];
+
+  const seenTrans = new Set();
+  for (const trans of ordered) {
+    if (!trans?.url || seenTrans.has(trans.url)) continue;
+    seenTrans.add(trans.url);
+
+    try {
+      const sep = trans.url.includes('?') ? '&' : '?';
+      const transUrl = `${trans.url}${sep}client_id=${encodeURIComponent(clientId)}${trackAuth}`;
+      const mediaRes = await fetchWithTimeout(transUrl, { headers: { Accept: 'application/json' } }, 10000);
+      if (!mediaRes.ok) continue;
+      const mediaJson = await mediaRes.json();
+      if (!mediaJson?.url) continue;
+
+      if (trans.format?.protocol === 'progressive') {
+        const audioRes = await fetchWithTimeout(mediaJson.url, {}, 30000);
+        if (!audioRes.ok) continue;
+        const buf = Buffer.from(await audioRes.arrayBuffer());
+        if (buf.length < 4096) continue;
+        return {
+          buffer: buf,
+          contentType: audioRes.headers.get('content-type') || 'audio/mpeg',
+          ext: 'mp3',
+          durationSec: Math.round(durationMs / 1000),
+          isFull: !isSnip,
+          source: 'soundcloud-mp3',
+        };
+      }
+
+      // HLS playlist (fMP4 AAC or raw MP3 segments)
+      const m3u8Res = await fetchWithTimeout(mediaJson.url, {}, 12000);
+      if (!m3u8Res.ok) continue;
+      const m3u8Text = await m3u8Res.text();
+      if (!m3u8Text.includes('#EXTM3U')) continue;
+
+      const resolveRel = (u) => {
+        try {
+          return new URL(u, mediaJson.url).toString();
+        } catch {
+          return u;
+        }
+      };
+
+      const mapMatch = m3u8Text.match(/#EXT-X-MAP:URI="([^"]+)"/);
+      const segUrls = m3u8Text
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith('#'))
+        .map(resolveRel);
+
+      if (!segUrls.length) continue;
+
+      const allUrls = mapMatch ? [resolveRel(mapMatch[1]), ...segUrls] : segUrls;
+      const fullBuf = await downloadInBatches(allUrls, 8);
+      if (fullBuf.length < 4096) continue;
+
+      const isMp4 = Boolean(mapMatch) || String(trans.format?.mime_type || '').includes('mp4');
+      return {
+        buffer: fullBuf,
+        contentType: isMp4 ? 'audio/mp4' : 'audio/mpeg',
+        ext: isMp4 ? 'm4a' : 'mp3',
+        durationSec: Math.round(durationMs / 1000),
+        isFull: !isSnip,
+        source: isMp4 ? 'soundcloud-m4a' : 'soundcloud-mp3',
+      };
+    } catch {
+      // Try next transcoding
+    }
+  }
+
+  const err = new Error('No downloadable stream available for this SoundCloud track');
+  err.statusCode = 404;
+  throw err;
+}
+
+async function streamRemoteAudio(audioUrl, req, res, { download = false, filename = 'track' } = {}) {
   const upstream = await fetchWithTimeout(audioUrl, {}, 20000);
   if (!upstream.ok) {
     return sendJson(res, upstream.status, { error: `Upstream audio returned ${upstream.status}` });
@@ -921,24 +1458,26 @@ async function streamRemoteAudio(audioUrl, res, { download = false, filename = '
 
   const buffer = Buffer.from(await upstream.arrayBuffer());
   const contentType = upstream.headers.get('content-type') || 'audio/mpeg';
-  const headers = {
-    'Content-Type': contentType,
-    'Content-Length': buffer.length,
-    'Access-Control-Allow-Origin': '*',
-    'Cache-Control': 'public, max-age=3600',
-  };
-
-  if (download) {
-    headers['Content-Disposition'] = `attachment; filename="${sanitizeFilename(filename)}.mp3"`;
-  }
-
-  res.writeHead(200, headers);
-  res.end(buffer);
+  const ext = contentType.includes('mp4') ? 'm4a' : 'mp3';
+  return sendAudioBuffer(
+    req,
+    res,
+    {
+      buffer,
+      contentType,
+      ext,
+      durationSec: 30,
+      isFull: false,
+      source: 'proxy',
+    },
+    { download, filename }
+  );
 }
 
-async function handleSoundCloudStream(reqUrl, res) {
+async function handleSoundCloudStream(reqUrl, req, res) {
   const scUrl = reqUrl.searchParams.get('url');
   const download = reqUrl.searchParams.get('download') === '1';
+  const fullOnly = reqUrl.searchParams.get('fullOnly') === '1';
   const filename = reqUrl.searchParams.get('filename') || 'budots-track';
 
   if (!scUrl) {
@@ -955,51 +1494,19 @@ async function handleSoundCloudStream(reqUrl, res) {
   }
 
   try {
-    let clientId = await getSoundCloudClientId(false);
-    const resolveTrack = async (cid) => {
-      const apiUrl = `https://api-v2.soundcloud.com/resolve?url=${encodeURIComponent(scUrl)}&client_id=${encodeURIComponent(cid)}`;
-      return fetchWithTimeout(apiUrl, { headers: { Accept: 'application/json' } }, 10000);
-    };
-
-    let trackRes = await resolveTrack(clientId);
-    if (trackRes.status === 401 || trackRes.status === 403) {
-      clientId = await getSoundCloudClientId(true);
-      trackRes = await resolveTrack(clientId);
-    }
-
-    if (!trackRes.ok) {
-      return sendJson(res, trackRes.status, { error: 'Could not resolve SoundCloud track' });
-    }
-
-    const trackData = await trackRes.json();
-    const transcodings = trackData?.media?.transcodings || [];
-
-    // Prefer direct progressive MP3 transcoding for clean offline caching
-    const progressive = transcodings.find(
-      (t) => t?.format?.protocol === 'progressive' && t?.url
+    const cacheKey = `sc:${scUrl}|full:${fullOnly ? '1' : '0'}`;
+    const audioObj = await getOrFetchCachedAudio(cacheKey, () =>
+      fetchSoundCloudAudioBuffer(scUrl, { fullOnly })
     );
-
-    if (!progressive) {
-      return sendJson(res, 404, { error: 'No progressive MP3 stream available for this SoundCloud track' });
-    }
-
-    const transUrl = `${progressive.url}${progressive.url.includes('?') ? '&' : '?'}client_id=${encodeURIComponent(clientId)}`;
-    const mediaRes = await fetchWithTimeout(transUrl, { headers: { Accept: 'application/json' } }, 10000);
-    if (!mediaRes.ok) {
-      return sendJson(res, mediaRes.status, { error: 'Failed to resolve stream media URL' });
-    }
-    const mediaJson = await mediaRes.json();
-    if (!mediaJson?.url) {
-      return sendJson(res, 404, { error: 'Stream URL missing' });
-    }
-
-    return await streamRemoteAudio(mediaJson.url, res, { download, filename });
+    return sendAudioBuffer(req, res, audioObj, { download, filename });
   } catch (err) {
-    return sendJson(res, 502, { error: `SoundCloud stream error: ${err.message}` });
+    return sendJson(res, err.statusCode || 502, {
+      error: `SoundCloud stream error: ${err.message}`,
+    });
   }
 }
 
-async function handleAudioProxy(reqUrl, res) {
+async function handleAudioProxy(reqUrl, req, res) {
   const target = reqUrl.searchParams.get('url');
   const download = reqUrl.searchParams.get('download') === '1';
   const filename = reqUrl.searchParams.get('filename') || 'budots-track';
@@ -1020,7 +1527,7 @@ async function handleAudioProxy(reqUrl, res) {
   }
 
   try {
-    return await streamRemoteAudio(target, res, { download, filename });
+    return await streamRemoteAudio(target, req, res, { download, filename });
   } catch (err) {
     return sendJson(res, 502, { error: `Audio download failed: ${err.message}` });
   }
@@ -1157,8 +1664,8 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
+      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Range',
     });
     return res.end();
   }
@@ -1169,6 +1676,10 @@ const server = http.createServer(async (req, res) => {
 
   if (reqUrl.pathname === '/api/youtube/search' || reqUrl.pathname === '/api/youtube/resolve') {
     return handleYouTubeSearch(reqUrl, res);
+  }
+
+  if (reqUrl.pathname === '/api/youtube/stream') {
+    return handleYouTubeStream(reqUrl, req, res);
   }
 
   if (reqUrl.pathname === '/api/lyrics') {
@@ -1184,11 +1695,11 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (reqUrl.pathname === '/api/soundcloud/stream') {
-    return handleSoundCloudStream(reqUrl, res);
+    return handleSoundCloudStream(reqUrl, req, res);
   }
 
   if (reqUrl.pathname === '/api/audio/proxy') {
-    return handleAudioProxy(reqUrl, res);
+    return handleAudioProxy(reqUrl, req, res);
   }
 
   if (reqUrl.pathname === '/api/ios-profile') {
@@ -1200,6 +1711,7 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       deezerProxy: '/api/deezer/*',
       youtubeResolver: '/api/youtube/resolve',
+      youtubeStream: '/api/youtube/stream',
       soundcloudResolver: '/api/soundcloud/resolve',
       soundcloudStream: '/api/soundcloud/stream',
       audioProxy: '/api/audio/proxy',

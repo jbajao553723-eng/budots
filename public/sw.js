@@ -1,4 +1,4 @@
-const CACHE_NAME = 'budots-shell-v5';
+const CACHE_NAME = 'budots-shell-v6';
 const SHELL_ASSETS = [
   './',
   './index.html',

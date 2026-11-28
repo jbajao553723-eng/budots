@@ -1,12 +1,13 @@
 /**
  * Budots Offline Music Store (IndexedDB)
  *
- * Persists real audio Blobs + metadata locally inside browser IndexedDB so
- * downloaded songs play instantly even with zero internet connection, and can
- * also be exported as standalone .mp3 files.
+ * Persists full-length audio Blobs (.m4a / .mp3) + metadata locally inside
+ * browser IndexedDB so downloaded songs play in full even with zero internet
+ * connection or with the phone screen turned off, and can also be exported as
+ * standalone audio files or playlist ZIP archives.
  */
 
-import { SoundCloudAPI } from './api.js';
+import { SoundCloudAPI, YouTubeAPI } from './api.js';
 
 const DB_NAME = 'budots_offline_v1';
 const DB_VERSION = 1;
@@ -32,7 +33,15 @@ function openDb() {
   return dbPromise;
 }
 
-async function fetchBlobWithFallback(endpoints) {
+function inferExtFromType(contentType, fallback = 'm4a') {
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.includes('mp4') || ct.includes('m4a') || ct.includes('aac')) return 'm4a';
+  if (ct.includes('mpeg') || ct.includes('mp3')) return 'mp3';
+  if (ct.includes('webm') || ct.includes('opus')) return 'webm';
+  return fallback;
+}
+
+async function fetchAudioWithMeta(endpoints) {
   for (const url of endpoints) {
     if (!url) continue;
     try {
@@ -43,8 +52,20 @@ async function fetchBlobWithFallback(endpoints) {
         continue;
       }
       const blob = await res.blob();
-      if (blob && blob.size > 4096) {
-        return blob;
+      if (blob && blob.size > 16384) {
+        const headerExt = (res.headers.get('x-budots-audio-ext') || '').toLowerCase();
+        const headerFull = res.headers.get('x-budots-audio-full');
+        const headerDur = Number(res.headers.get('x-budots-duration-sec')) || 0;
+        const headerSource = res.headers.get('x-budots-audio-source') || '';
+        const ext = headerExt || inferExtFromType(contentType || blob.type, 'm4a');
+        return {
+          blob,
+          ext,
+          mimeType: contentType || blob.type || (ext === 'm4a' ? 'audio/mp4' : 'audio/mpeg'),
+          isFull: headerFull === '1' ? true : headerFull === '0' ? false : blob.size > 750000,
+          durationSec: headerDur,
+          source: headerSource,
+        };
       }
     } catch {
       // Try next source
@@ -78,6 +99,82 @@ function buildApiCandidates(pathWithQuery) {
   return list;
 }
 
+function uniqueNonEmpty(arr) {
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    const val = String(item || '').trim();
+    if (!val || seen.has(val)) continue;
+    seen.add(val);
+    out.push(val);
+  }
+  return out;
+}
+
+async function tryDownloadYouTubeFull(track, safeFile, preferredVideoId = null) {
+  const videoIds = uniqueNonEmpty([
+    preferredVideoId,
+    track.videoId,
+    track.youtubeVideoId,
+  ]);
+
+  if (!videoIds.length) {
+    try {
+      const resolved = await YouTubeAPI.resolveForTrack(track, 6);
+      for (const cand of resolved.tracks || []) {
+        if (cand?.videoId) videoIds.push(cand.videoId);
+      }
+    } catch {
+      // Fall through to SoundCloud
+    }
+  }
+
+  for (const vid of uniqueNonEmpty(videoIds).slice(0, 3)) {
+    const qs = new URLSearchParams({ videoId: vid, filename: safeFile });
+    const result = await fetchAudioWithMeta(
+      buildApiCandidates(`/api/youtube/stream?${qs.toString()}`)
+    );
+    if (result && result.blob) {
+      return { ...result, youtubeVideoId: vid, offlineSource: 'youtube-full' };
+    }
+  }
+
+  return null;
+}
+
+async function tryDownloadSoundCloudFull(track, safeFile, preferredScUrl = null) {
+  const scUrls = uniqueNonEmpty([preferredScUrl, track.soundcloudUrl]);
+  const expectedDurSec = Number(track.durationSec) || 0;
+
+  if (!scUrls.length) {
+    try {
+      const resolved = await SoundCloudAPI.resolveForTrack(track, 10);
+      const matches = (resolved.tracks || []).filter((t) => {
+        if (!t?.permalinkUrl) return false;
+        if (t.policy === 'BLOCK' || t.policy === 'SNIP') return false;
+        // Never pick a ~30s preview when the song itself is longer than 1 minute
+        if (expectedDurSec > 60 && t.durationMs > 0 && t.durationMs < 45000) return false;
+        return true;
+      });
+      for (const m of matches) scUrls.push(m.permalinkUrl);
+    } catch {
+      // Fall through
+    }
+  }
+
+  for (const scUrl of uniqueNonEmpty(scUrls).slice(0, 3)) {
+    const qs = new URLSearchParams({ url: scUrl, fullOnly: '1', filename: safeFile });
+    const result = await fetchAudioWithMeta(
+      buildApiCandidates(`/api/soundcloud/stream?${qs.toString()}`)
+    );
+    if (result && result.blob) {
+      return { ...result, soundcloudUrl: scUrl, offlineSource: 'soundcloud-full' };
+    }
+  }
+
+  return null;
+}
+
 export const OfflineStore = {
   async getAllRecords() {
     const db = await openDb();
@@ -98,6 +195,11 @@ export const OfflineStore = {
     return rows.map(({ audioBlob, ...meta }) => ({
       ...meta,
       sizeBytes: meta.sizeBytes || audioBlob?.size || 0,
+      fileExt: meta.fileExt || inferExtFromType(meta.mimeType || audioBlob?.type, 'mp3'),
+      isFullTrack:
+        typeof meta.isFullTrack === 'boolean'
+          ? meta.isFullTrack
+          : meta.offlineSource !== 'deezer-preview' && (meta.sizeBytes || audioBlob?.size || 0) > 750000,
       offlineReady: true,
     }));
   },
@@ -149,62 +251,70 @@ export const OfflineStore = {
   },
 
   /**
-   * Download audio for a track (SoundCloud progressive stream first, Deezer preview fallback)
-   * and store the Blob in IndexedDB for true offline playback.
+   * Download FULL-LENGTH audio for a track (YouTube audio-only M4A -> SoundCloud full stream ->
+   * Deezer 30s preview only as absolute last resort) and store the Blob in IndexedDB.
    */
-  async downloadTrack(track) {
+  async downloadTrack(track, { activeVideoId = null, activeSoundCloudUrl = null } = {}) {
     if (!track || !track.uid) {
       throw new Error('Invalid track');
     }
 
-    let scUrl = track.soundcloudUrl || null;
-    if (!scUrl) {
-      try {
-        const resolved = await SoundCloudAPI.resolveForTrack(track, 4);
-        const match = (resolved.tracks || []).find((t) => t.policy !== 'BLOCK' && t.permalinkUrl);
-        if (match) scUrl = match.permalinkUrl;
-      } catch {
-        // Proceed with preview fallback
+    const safeFile = `${track.artist || 'Budots'} - ${track.title || 'Track'}`;
+    let downloaded = null;
+
+    if (track.source === 'soundcloud' && (track.soundcloudUrl || activeSoundCloudUrl)) {
+      // Direct SoundCloud tracks: prefer full SoundCloud stream first, then YouTube
+      downloaded = await tryDownloadSoundCloudFull(track, safeFile, activeSoundCloudUrl);
+      if (!downloaded) {
+        downloaded = await tryDownloadYouTubeFull(track, safeFile, activeVideoId);
+      }
+    } else {
+      // Deezer / YouTube catalog tracks: prefer full YouTube audio-only M4A first, then full SoundCloud
+      downloaded = await tryDownloadYouTubeFull(track, safeFile, activeVideoId);
+      if (!downloaded) {
+        downloaded = await tryDownloadSoundCloudFull(track, safeFile, activeSoundCloudUrl);
       }
     }
 
-    const safeFile = `${track.artist || 'Budots'} - ${track.title || 'Track'}`;
-    let audioBlob = null;
-    let offlineSource = 'soundcloud';
-
-    // 1. Try full SoundCloud progressive MP3 stream via backend
-    if (scUrl) {
-      const qs = new URLSearchParams({ url: scUrl, filename: safeFile });
-      audioBlob = await fetchBlobWithFallback(
-        buildApiCandidates(`/api/soundcloud/stream?${qs.toString()}`)
-      );
-    }
-
-    // 2. Fallback to Deezer audio MP3 via proxy (or direct fetch)
-    if (!audioBlob && track.previewUrl) {
-      offlineSource = 'deezer-preview';
+    // Last-resort fallback: Deezer 30s preview only if full sources failed (e.g. server unreachable)
+    if (!downloaded && track.previewUrl) {
       const qs = new URLSearchParams({ url: track.previewUrl, filename: safeFile });
-      audioBlob = await fetchBlobWithFallback([
+      const preview = await fetchAudioWithMeta([
         ...buildApiCandidates(`/api/audio/proxy?${qs.toString()}`),
         track.previewUrl,
       ]);
+      if (preview && preview.blob) {
+        downloaded = {
+          ...preview,
+          isFull: false,
+          ext: 'mp3',
+          offlineSource: 'deezer-preview',
+        };
+      }
     }
 
-    if (!audioBlob) {
-      throw new Error(`Could not download audio for "${track.title}". Make sure the Budots server is running or try another track.`);
+    if (!downloaded || !downloaded.blob) {
+      throw new Error(
+        `Could not download full audio for "${track.title}". Make sure the Budots server (node server.js) is running.`
+      );
     }
 
-    // Cache artwork locally as Data URL when possible so covers show offline too
+    // Cache artwork locally as Data URL when possible so covers show offline & on lock screen too
     const coverData = await fetchCoverDataUrl(track.coverSmall || track.cover || '');
 
     const record = {
       ...track,
       cover: coverData || track.cover || '',
       coverSmall: coverData || track.coverSmall || '',
-      soundcloudUrl: scUrl || track.soundcloudUrl || null,
-      audioBlob,
-      sizeBytes: audioBlob.size,
-      offlineSource,
+      durationSec: downloaded.durationSec || track.durationSec || 0,
+      youtubeVideoId: downloaded.youtubeVideoId || track.youtubeVideoId || track.videoId || null,
+      soundcloudUrl: downloaded.soundcloudUrl || track.soundcloudUrl || null,
+      audioBlob: downloaded.blob,
+      mimeType: downloaded.mimeType,
+      fileExt: downloaded.ext || 'm4a',
+      sizeBytes: downloaded.blob.size,
+      isFullTrack: Boolean(downloaded.isFull),
+      offlineSource: downloaded.offlineSource,
       downloadedAt: Date.now(),
     };
 
@@ -217,20 +327,21 @@ export const OfflineStore = {
   },
 
   /**
-   * Export an offline track as a local .mp3 file download to the user's device.
+   * Export an offline track as a local .m4a / .mp3 file download to the user's device.
    */
   async exportTrackFile(uid) {
     const rec = await this.getRecord(uid);
     if (!rec || !rec.audioBlob) {
       throw new Error('Track is not downloaded offline yet.');
     }
+    const ext = rec.fileExt || inferExtFromType(rec.mimeType || rec.audioBlob.type, 'm4a');
     const url = URL.createObjectURL(rec.audioBlob);
     const a = document.createElement('a');
     const cleanName = `${rec.artist || 'Budots'} - ${rec.title || 'Track'}`
       .replace(/[<>:"/\\|?*]/g, '')
       .trim();
     a.href = url;
-    a.download = `${cleanName || 'budots-track'}.mp3`;
+    a.download = `${cleanName || 'budots-track'}.${ext}`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -246,8 +357,8 @@ export function formatBytes(bytes) {
 }
 
 // ==================== PURE-JS STANDARD ZIP BUILDER (STORE / METHOD 0) ====================
-// Creates a valid .zip archive containing .mp3 tracks + .m3u + metadata JSON
-// with zero external libraries (MP3s are already compressed, so STORE is instant).
+// Creates a valid .zip archive containing audio tracks + .m3u + metadata JSON
+// with zero external libraries (M4A/MP3 are already compressed, so STORE is instant).
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -379,8 +490,8 @@ function triggerBlobDownload(blob, filename) {
 }
 
 /**
- * Download an entire playlist (ensuring tracks are cached offline first) as a real .zip archive
- * containing numbered .mp3 files, an .m3u playlist file, and a Budots JSON backup.
+ * Download an entire playlist (ensuring full tracks are cached offline first) as a real .zip archive
+ * containing numbered .m4a/.mp3 files, an .m3u playlist file, and a Budots JSON backup.
  */
 export async function downloadPlaylistAsZip(playlistTitle, tracks, onProgress = null) {
   const list = Array.isArray(tracks) ? tracks.filter(Boolean) : [];
@@ -413,19 +524,20 @@ export async function downloadPlaylistAsZip(playlistTitle, tracks, onProgress = 
 
     if (!rec || !rec.audioBlob) continue;
 
+    const ext = rec.fileExt || inferExtFromType(rec.mimeType || rec.audioBlob.type, 'm4a');
     const num = String(downloadedCount + 1).padStart(2, '0');
     let baseName = `${num} - ${sanitizeZipFilename(`${track.artist || 'Budots'} - ${track.title || 'Track'}`)}`;
-    let mp3Name = `${baseName}.mp3`;
+    let audioName = `${baseName}.${ext}`;
     let suffix = 2;
-    while (usedNames.has(mp3Name.toLowerCase())) {
-      mp3Name = `${baseName} (${suffix++}).mp3`;
+    while (usedNames.has(audioName.toLowerCase())) {
+      audioName = `${baseName} (${suffix++}).${ext}`;
     }
-    usedNames.add(mp3Name.toLowerCase());
+    usedNames.add(audioName.toLowerCase());
 
     const audioBytes = new Uint8Array(await rec.audioBlob.arrayBuffer());
-    entries.push({ name: mp3Name, data: audioBytes });
-    m3uLines.push(`#EXTINF:${Math.round(track.durationSec || 0)},${track.artist || 'Unknown'} - ${track.title || 'Untitled'}`);
-    m3uLines.push(mp3Name);
+    entries.push({ name: audioName, data: audioBytes });
+    m3uLines.push(`#EXTINF:${Math.round(rec.durationSec || track.durationSec || 0)},${track.artist || 'Unknown'} - ${track.title || 'Untitled'}`);
+    m3uLines.push(audioName);
     manifestTracks.push({
       uid: track.uid,
       source: track.source,
@@ -437,8 +549,9 @@ export async function downloadPlaylistAsZip(playlistTitle, tracks, onProgress = 
       albumId: track.albumId || null,
       cover: track.cover || '',
       coverSmall: track.coverSmall || '',
-      durationSec: track.durationSec || 0,
+      durationSec: rec.durationSec || track.durationSec || 0,
       previewUrl: track.previewUrl || null,
+      youtubeVideoId: rec.youtubeVideoId || track.youtubeVideoId || null,
       soundcloudUrl: rec.soundcloudUrl || track.soundcloudUrl || null,
     });
 
@@ -492,4 +605,3 @@ export function exportPlaylistAsJson(playlistTitle, description, tracks) {
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
   triggerBlobDownload(blob, `${safePlaylist}.budots.json`);
 }
-
