@@ -2062,6 +2062,7 @@ function renderUserCollectionView({
     showToast(`Exported "${title}" playlist JSON`, 'success');
   });
   document.getElementById('btn-delete-playlist')?.addEventListener('click', () => {
+    if (!window.confirm(`Delete playlist "${title}"? This cannot be undone.`)) return;
     deleteCustomPlaylist(customPlaylistId);
   });
 }
@@ -2589,10 +2590,12 @@ els.btnClearQueue.addEventListener('click', () => {
 
 // Playlist Creation Modal
 function openPlaylistModal() {
+  closeMobileSidebar();
   els.playlistNameInput.value = '';
   els.playlistDescInput.value = '';
   els.playlistModal.classList.remove('hidden');
-  els.playlistNameInput.focus();
+  // Delay focus slightly so iOS Safari opens the keyboard after the drawer closes
+  setTimeout(() => els.playlistNameInput.focus(), 50);
 }
 
 function closePlaylistModal() {
@@ -2840,7 +2843,15 @@ document.getElementById('import-playlist-file')?.addEventListener('change', asyn
     const text = await file.text();
     const parsed = JSON.parse(text);
     const name = String(parsed.name || file.name.replace(/\.budots\.json$|\.json$/i, '')).trim() || 'Imported Playlist';
-    const tracks = Array.isArray(parsed.tracks) ? parsed.tracks.filter((t) => t && t.title) : [];
+    const tracks = Array.isArray(parsed.tracks)
+      ? parsed.tracks
+          .filter((t) => t && t.title)
+          .map((t, i) => ({
+            ...t,
+            uid: t.uid || `${t.source || 'import'}-${t.id || `${Date.now()}-${i}`}`,
+            artist: t.artist || 'Unknown artist',
+          }))
+      : [];
     if (!tracks.length) {
       showToast('No valid tracks found in playlist JSON', 'error');
       return;
@@ -2974,97 +2985,35 @@ els.quickCreatePlForm?.addEventListener('submit', (e) => {
   saveUserData();
   renderSidebarLibrary();
   els.quickPlNameInput.value = '';
+  els.quickPlNameInput.blur();
   renderAddToPlaylistList();
   showToast(`Created "${pl.name}" and added song`, 'success');
 });
 
 // ==================== INSTALL APP (PWA + iOS .mobileconfig PROFILE) ====================
 
-function openInstallModal() {
-  if (!els.installModal) return;
-  if (state.deferredInstallPrompt) {
-    els.btnPwaInstall.textContent = 'Install Now';
-    els.pwaInstallDesc.textContent = 'Ready! Click Install Now to add Budots to your device.';
-  } else {
-    els.btnPwaInstall.textContent = 'Install Guide';
-    els.pwaInstallDesc.textContent = 'In Chrome/Edge, click the install icon in the address bar or use the iOS options below.';
-  }
-  els.installModal.classList.remove('hidden');
+const UA = navigator.userAgent || '';
+const IS_IOS =
+  /iPad|iPhone|iPod/.test(UA) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// Chrome/Firefox/Edge/in-app browsers on iOS cannot install configuration profiles
+const IS_IOS_NON_SAFARI =
+  IS_IOS && /CriOS|FxiOS|EdgiOS|OPiOS|OPT\/|GSA\/|YaBrowser|DuckDuckGo|FBAN|FBAV|Instagram|Line\//.test(UA);
+const IS_STANDALONE =
+  Boolean(window.matchMedia?.('(display-mode: standalone)').matches) || window.navigator.standalone === true;
+const IS_LOCALHOST = ['localhost', '127.0.0.1', '[::1]', ''].includes(window.location.hostname);
+
+// Detected at startup so the profile download can run synchronously inside the tap (iOS needs a user gesture)
+let iosProfileServerAvailable = false;
+let iosProfileFallbackUrl = '';
+
+function getAppUrl() {
+  return window.location.href.split('#')[0].split('?')[0];
 }
 
-function closeInstallModal() {
-  els.installModal?.classList.add('hidden');
-}
-
-els.btnInstallApp?.addEventListener('click', openInstallModal);
-els.btnLoginInstall?.addEventListener('click', openInstallModal);
-els.btnCloseInstall?.addEventListener('click', closeInstallModal);
-els.installModal?.addEventListener('click', (e) => {
-  if (e.target === els.installModal) closeInstallModal();
-});
-
-window.addEventListener('beforeinstallprompt', (e) => {
-  e.preventDefault();
-  state.deferredInstallPrompt = e;
-});
-
-window.addEventListener('appinstalled', () => {
-  state.deferredInstallPrompt = null;
-  closeInstallModal();
-  showToast('Budots installed to your device!', 'success');
-});
-
-els.btnPwaInstall?.addEventListener('click', async () => {
-  if (state.deferredInstallPrompt) {
-    state.deferredInstallPrompt.prompt();
-    const { outcome } = await state.deferredInstallPrompt.userChoice;
-    state.deferredInstallPrompt = null;
-    if (outcome === 'accepted') {
-      closeInstallModal();
-    }
-    return;
-  }
-  showToast('Open browser menu → "Install app" or "Add to Home screen"');
-});
-
-async function downloadIosProfile() {
-  const currentAppUrl = window.location.href.split('#')[0];
-
-  // Try server endpoint first (works natively on iOS Safari with proper MIME type)
-  try {
-    const serverEndpoint = `/api/ios-profile?url=${encodeURIComponent(currentAppUrl)}`;
-    const probe = await fetch(serverEndpoint);
-    const ct = (probe.headers.get('content-type') || '').toLowerCase();
-    if (probe.ok && ct.includes('apple-aspen-config')) {
-      window.location.href = serverEndpoint;
-      showToast('Downloading Budots.mobileconfig iOS profile...', 'success');
-      return;
-    }
-  } catch {
-    // Fallback to client-side .mobileconfig generation (works on Live Server too!)
-  }
-
-  let iconBase64 = '';
-  try {
-    const res = await fetch('./icons/apple-touch-icon.png');
-    if (res.ok) {
-      const buf = await res.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let bin = '';
-      for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
-      iconBase64 = btoa(bin);
-    }
-  } catch {
-    iconBase64 = '';
-  }
-
-  const xmlSafeUrl = currentAppUrl
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+function buildMobileconfigPlist(appUrl, iconBase64 = '') {
+  const xmlSafeUrl = appUrl.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const iconEntry = iconBase64 ? `      <key>Icon</key>\n      <data>${iconBase64}</data>\n` : '';
-
-  const plist = `<?xml version="1.0" encoding="UTF-8"?>
+  return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -3113,17 +3062,162 @@ ${iconEntry}      <key>IsRemovable</key>
   <integer>1</integer>
 </dict>
 </plist>`;
+}
 
-  const blob = new Blob([plist], { type: 'application/x-apple-aspen-config' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'Budots.mobileconfig';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
-  showToast('Downloaded Budots.mobileconfig — open Settings to install', 'success');
+function plistToDataUrl(plist) {
+  return `data:application/x-apple-aspen-config;base64,${btoa(unescape(encodeURIComponent(plist)))}`;
+}
+
+async function prepareIosProfile() {
+  // 1) Prefer the Node server endpoint (proper MIME type => iOS Safari opens the profile installer)
+  try {
+    const res = await fetch('/api/health', { cache: 'no-store' });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (res.ok && ct.includes('json')) {
+      const data = await res.json();
+      iosProfileServerAvailable = Boolean(data && data.iosProfile);
+    }
+  } catch {
+    iosProfileServerAvailable = false;
+  }
+  if (iosProfileServerAvailable) return;
+
+  // 2) Static hosting fallback (Live Server, GitHub Pages...): pre-generate the profile as a data: URL
+  let iconBase64 = '';
+  try {
+    const res = await fetch('./icons/apple-touch-icon.png');
+    if (res.ok) {
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+      iconBase64 = btoa(bin);
+    }
+  } catch {
+    iconBase64 = '';
+  }
+  iosProfileFallbackUrl = plistToDataUrl(buildMobileconfigPlist(getAppUrl(), iconBase64));
+}
+prepareIosProfile();
+
+function openInstallModal() {
+  if (!els.installModal) return;
+  if (IS_STANDALONE) {
+    els.btnPwaInstall.textContent = 'Installed';
+    els.pwaInstallDesc.textContent = 'Budots is already running as an installed app on this device.';
+  } else if (state.deferredInstallPrompt) {
+    els.btnPwaInstall.textContent = 'Install Now';
+    els.pwaInstallDesc.textContent = 'Ready! Tap Install Now to add Budots to your device.';
+  } else if (IS_IOS) {
+    els.btnPwaInstall.textContent = 'How to';
+    els.pwaInstallDesc.textContent = IS_IOS_NON_SAFARI
+      ? 'On iPhone/iPad, open this page in Safari to install Budots.'
+      : 'On iPhone/iPad use the iOS Profile or Safari "Add to Home Screen" below.';
+  } else {
+    els.btnPwaInstall.textContent = 'Install Guide';
+    els.pwaInstallDesc.textContent = 'In Chrome/Edge, click the install icon in the address bar or use the browser menu.';
+  }
+  els.installModal.classList.remove('hidden');
+}
+
+function closeInstallModal() {
+  els.installModal?.classList.add('hidden');
+}
+
+els.btnInstallApp?.addEventListener('click', openInstallModal);
+els.btnLoginInstall?.addEventListener('click', openInstallModal);
+els.btnCloseInstall?.addEventListener('click', closeInstallModal);
+els.installModal?.addEventListener('click', (e) => {
+  if (e.target === els.installModal) closeInstallModal();
+});
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  state.deferredInstallPrompt = e;
+});
+
+window.addEventListener('appinstalled', () => {
+  state.deferredInstallPrompt = null;
+  closeInstallModal();
+  showToast('Budots installed to your device!', 'success');
+});
+
+els.btnPwaInstall?.addEventListener('click', async () => {
+  if (IS_STANDALONE) {
+    showToast('Budots is already installed', 'success');
+    return;
+  }
+  if (state.deferredInstallPrompt) {
+    const promptEvent = state.deferredInstallPrompt;
+    state.deferredInstallPrompt = null;
+    try {
+      promptEvent.prompt();
+      const { outcome } = await promptEvent.userChoice;
+      if (outcome === 'accepted') closeInstallModal();
+    } catch {
+      showToast('Install prompt unavailable — use the browser menu → "Install app"');
+    }
+    return;
+  }
+  if (IS_IOS) {
+    showToast(
+      IS_IOS_NON_SAFARI
+        ? 'Open this page in Safari, then tap Share → "Add to Home Screen"'
+        : 'Tap the Share icon in Safari → "Add to Home Screen" → Add'
+    );
+    return;
+  }
+  showToast('Open browser menu → "Install app" or "Add to Home screen"');
+});
+
+function downloadIosProfile() {
+  if (IS_STANDALONE) {
+    showToast('Budots is already installed on this device', 'success');
+    return;
+  }
+  if (IS_IOS_NON_SAFARI) {
+    showToast('iOS only installs profiles from Safari — open this page in Safari and tap Download again', 'error');
+    return;
+  }
+  if (IS_IOS && IS_LOCALHOST) {
+    showToast("Open Budots with your computer's Wi-Fi IP address (not localhost) on your iPhone", 'error');
+    return;
+  }
+
+  const appUrl = getAppUrl();
+  const doneMsg = IS_IOS
+    ? 'Tap "Allow", then open Settings → Profile Downloaded → Install'
+    : 'Downloaded Budots.mobileconfig — AirDrop/send it to your iPhone';
+
+  // Navigate synchronously inside the tap — iOS Safari then shows its
+  // "This website is trying to download a configuration profile" prompt.
+  if (iosProfileServerAvailable) {
+    const endpoint = `/api/ios-profile?url=${encodeURIComponent(appUrl)}`;
+    if (IS_IOS) {
+      window.location.href = endpoint;
+    } else {
+      const a = document.createElement('a');
+      a.href = endpoint;
+      a.download = 'Budots.mobileconfig';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+    showToast(doneMsg, 'success');
+    return;
+  }
+
+  const href = iosProfileFallbackUrl || plistToDataUrl(buildMobileconfigPlist(appUrl));
+  if (IS_IOS) {
+    window.location.href = href;
+  } else {
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = 'Budots.mobileconfig';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+  showToast(doneMsg, 'success');
 }
 
 els.btnDownloadIosProfile?.addEventListener('click', downloadIosProfile);

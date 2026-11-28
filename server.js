@@ -587,9 +587,10 @@ async function handleAudioProxy(reqUrl, res) {
   }
 }
 
-function handleIosProfile(reqUrl, res) {
+function handleIosProfile(reqUrl, res, req) {
   const requestedUrl = reqUrl.searchParams.get('url');
-  const defaultUrl = `http://${reqUrl.headers?.host || `localhost:${PORT}`}/`;
+  const proto = String(req?.headers?.['x-forwarded-proto'] || 'http').split(',')[0].trim();
+  const defaultUrl = `${proto}://${req?.headers?.host || `localhost:${PORT}`}/`;
   let appUrl = defaultUrl;
 
   if (requestedUrl) {
@@ -744,7 +745,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (reqUrl.pathname === '/api/ios-profile') {
-    return handleIosProfile(reqUrl, res);
+    return handleIosProfile(reqUrl, res, req);
   }
 
   if (reqUrl.pathname === '/api/health') {
@@ -763,4 +764,17 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`Budots music server running at http://localhost:${PORT}`);
+  // Print LAN URLs so the app (and iOS profile) can be opened from an iPhone/iPad on the same Wi-Fi
+  try {
+    const nets = require('os').networkInterfaces();
+    for (const list of Object.values(nets)) {
+      for (const net of list || []) {
+        if (net.family === 'IPv4' && !net.internal) {
+          console.log(`  On your phone (same Wi-Fi): http://${net.address}:${PORT}`);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
 });
