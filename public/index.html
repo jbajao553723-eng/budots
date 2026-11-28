@@ -53,6 +53,9 @@
   <!-- Minimalist Black & Green Theme (relative path for Live Server + Node compatibility) -->
   <link rel="stylesheet" href="./styles.css" />
 
+  <!-- Official YouTube IFrame Player API -->
+  <script src="https://www.youtube.com/iframe_api" async></script>
+
   <!-- Official SoundCloud Embedded Player API -->
   <script src="https://w.soundcloud.com/player/api.js"></script>
 </head>
@@ -395,13 +398,13 @@
 
           <div class="sc-widget-section">
             <div class="sc-widget-section-header">
-              <span>SoundCloud Stream</span>
-              <a id="sc-open-external" href="https://soundcloud.com" target="_blank" rel="noopener noreferrer" class="sc-external-link hidden">
+              <span id="stream-section-label">YouTube &amp; SoundCloud Stream</span>
+              <a id="sc-open-external" href="https://youtube.com" target="_blank" rel="noopener noreferrer" class="sc-external-link hidden">
                 Open ↗
               </a>
             </div>
             <p class="sc-widget-hint" id="sc-widget-hint">
-              Controlled via <code>SC.Widget</code> API.
+              Powered by <code>YT.Player</code> &amp; <code>SC.Widget</code> APIs.
             </p>
             <div class="sc-widget-slot" id="sc-widget-slot"></div>
           </div>
@@ -434,9 +437,12 @@
 
     <!-- Bottom Minimalist Player Bar -->
     <footer class="player-bar" id="player-bar">
-      <!-- Left: Current Track -->
+      <!-- Left: Mini YouTube Video Frame (kept visible per YouTube ToS) + Album Art + Track Info -->
       <div class="player-left">
-        <div class="player-art-wrap" id="player-art-wrap" title="Open Now Playing & SoundCloud Widget">
+        <div class="yt-mini-wrap hidden" id="yt-mini-wrap" title="YouTube Player (kept visible per YouTube ToS)">
+          <div id="yt-iframe-container"></div>
+        </div>
+        <div class="player-art-wrap" id="player-art-wrap" title="Open Now Playing & Stream Panel">
           <img id="player-art" src="" alt="" class="hidden" />
           <div class="player-art-empty" id="player-art-empty">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" class="text-zinc-600">
@@ -473,7 +479,7 @@
       <!-- Center: Transport Controls + Progress Bar -->
       <div class="player-center">
         <div class="transport-controls">
-          <button class="icon-btn subtle hidden sm:grid" id="btn-shuffle" title="Shuffle" aria-label="Shuffle">
+          <button class="icon-btn subtle" id="btn-shuffle" title="Shuffle" aria-label="Shuffle">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="16 3 21 3 21 8" />
               <line x1="4" y1="20" x2="21" y2="3" />
@@ -550,7 +556,7 @@
             <path d="M4 6h16M4 12h10M4 18h10M18 11v7M15 15l3 3 3-3" />
           </svg>
         </button>
-        <div class="volume-wrap hidden lg:flex">
+        <div class="volume-wrap">
           <button class="icon-btn subtle" id="btn-mute" title="Mute (M)" aria-label="Mute or unmute">
             <svg id="icon-vol-high" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
               <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
@@ -630,6 +636,187 @@
 
   <!-- Hidden Fallback HTML5 Audio for Deezer 30s Previews -->
   <audio id="fallback-audio" preload="none"></audio>
+
+  <!-- Spotify-Style Full-Screen Now Playing Sheet -->
+  <div class="fs-player hidden" id="fs-player" role="dialog" aria-modal="true" aria-label="Now Playing">
+    <div class="fs-player-inner">
+      <!-- Top Bar -->
+      <header class="fs-header" id="fs-drag-handle">
+        <button type="button" class="fs-icon-btn" id="btn-fs-close" aria-label="Minimize player" title="Minimize">
+          <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="6 9 12 15 18 9" />
+          </svg>
+        </button>
+        <div class="fs-context">
+          <div class="fs-context-sub">PLAYING FROM</div>
+          <div class="fs-context-title" id="fs-context-title">Budots</div>
+        </div>
+        <button type="button" class="fs-icon-btn" id="btn-fs-more" aria-label="More options" title="More options">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+            <circle cx="5" cy="12" r="2" />
+            <circle cx="12" cy="12" r="2" />
+            <circle cx="19" cy="12" r="2" />
+          </svg>
+        </button>
+      </header>
+
+      <!-- Main Square Album Artwork -->
+      <div class="fs-art-stage">
+        <div class="fs-art-wrap" id="fs-art-wrap">
+          <img id="fs-art" src="" alt="" class="hidden" />
+          <div class="fs-art-empty" id="fs-art-empty">
+            <svg viewBox="0 0 24 24" width="64" height="64" fill="currentColor" class="text-white/25">
+              <path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z" />
+            </svg>
+          </div>
+        </div>
+      </div>
+
+      <!-- Track Title, Artist & Save/Playlist Controls -->
+      <div class="fs-meta-row">
+        <div class="fs-meta-text">
+          <div class="fs-title" id="fs-title">No track selected</div>
+          <button type="button" class="fs-artist" id="fs-artist">Select a track to play</button>
+        </div>
+        <div class="fs-meta-actions">
+          <button type="button" class="fs-icon-btn" id="btn-fs-add-pl" title="Add to Playlist" aria-label="Add to playlist">
+            <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+              <circle cx="12" cy="12" r="9.5" />
+              <path d="M12 8v8M8 12h8" />
+            </svg>
+          </button>
+          <button type="button" class="fs-like-btn" id="btn-fs-like" title="Save to Liked Songs" aria-label="Like track">
+            <svg class="fs-like-outline" viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="9.5" />
+              <path d="M12 8v8M8 12h8" />
+            </svg>
+            <svg class="fs-like-check hidden" viewBox="0 0 24 24" width="25" height="25" fill="none">
+              <circle cx="12" cy="12" r="10.5" fill="#1db954" />
+              <polyline points="7.5 12.5 10.6 15.5 16.8 9" stroke="#050505" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Progress Scrubber -->
+      <div class="fs-progress-block">
+        <div class="range-slider fs-range-slider" id="fs-progress-slider" role="slider" aria-label="Track progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+          <div class="range-track fs-range-track">
+            <div class="range-buffer" id="fs-progress-buffer"></div>
+            <div class="range-fill fs-range-fill" id="fs-progress-fill"></div>
+          </div>
+          <div class="range-thumb fs-range-thumb" id="fs-progress-thumb"></div>
+        </div>
+        <div class="fs-time-row">
+          <span id="fs-time-current">0:00</span>
+          <span id="fs-time-remaining">-0:00</span>
+        </div>
+      </div>
+
+      <!-- Primary Transport Controls -->
+      <div class="fs-controls">
+        <button type="button" class="fs-ctrl-btn" id="btn-fs-shuffle" title="Shuffle" aria-label="Shuffle">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="16 3 21 3 21 8" />
+            <line x1="4" y1="20" x2="21" y2="3" />
+            <polyline points="21 16 21 21 16 21" />
+            <line x1="15" y1="15" x2="21" y2="21" />
+            <line x1="4" y1="4" x2="9" y2="9" />
+          </svg>
+        </button>
+        <button type="button" class="fs-ctrl-btn fs-skip-btn" id="btn-fs-prev" title="Previous" aria-label="Previous track">
+          <svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor">
+            <path d="M6 6h2.2v12H6zm3.5 6 9.5 6.5v-13z" />
+          </svg>
+        </button>
+        <button type="button" class="fs-play-btn" id="btn-fs-play-pause" title="Play / Pause" aria-label="Play or pause">
+          <svg class="icon-play" viewBox="0 0 24 24" width="28" height="28" fill="currentColor">
+            <path d="M8 5v14l11-7z" />
+          </svg>
+          <svg class="icon-pause hidden" viewBox="0 0 24 24" width="28" height="28" fill="currentColor">
+            <path d="M6 5h4v14H6zm8 0h4v14h-4z" />
+          </svg>
+          <span class="play-spinner hidden" id="fs-play-spinner"></span>
+        </button>
+        <button type="button" class="fs-ctrl-btn fs-skip-btn" id="btn-fs-next" title="Next" aria-label="Next track">
+          <svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor">
+            <path d="M15.8 6H18v12h-2.2zM5 18.5 14.5 12 5 5.5z" />
+          </svg>
+        </button>
+        <button type="button" class="fs-ctrl-btn" id="btn-fs-repeat" title="Loop" aria-label="Loop">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="17 1 21 5 17 9" />
+            <path d="M3 11V9a4 4 0 0 1 4-4h14" />
+            <polyline points="7 23 3 19 7 15" />
+            <path d="M21 13v2a4 4 0 0 1-4 4H3" />
+          </svg>
+          <span class="repeat-one-badge hidden" id="fs-repeat-one-badge">1</span>
+        </button>
+      </div>
+
+      <!-- Bottom Utility Bar: Active Output/Studio, Share/Download, Queue -->
+      <div class="fs-utility-row">
+        <button type="button" class="fs-device-pill" id="btn-fs-device" title="Audio Engine & Equalizer">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="2" width="16" height="20" rx="2" />
+            <circle cx="12" cy="14" r="4" />
+            <line x1="12" y1="6" x2="12.01" y2="6" />
+          </svg>
+          <span id="fs-device-label">YouTube Player</span>
+        </button>
+        <div class="fs-utility-right">
+          <button type="button" class="fs-icon-btn" id="btn-fs-download" title="Download for Offline" aria-label="Download offline">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+          </button>
+          <button type="button" class="fs-icon-btn" id="btn-fs-share" title="Share track" aria-label="Share track">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
+              <polyline points="16 6 12 2 8 6" />
+              <line x1="12" y1="2" x2="12" y2="15" />
+            </svg>
+          </button>
+          <button type="button" class="fs-icon-btn" id="btn-fs-queue" title="Open Queue" aria-label="Queue">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="4" y1="6" x2="20" y2="6" />
+              <line x1="4" y1="12" x2="20" y2="12" />
+              <line x1="4" y1="18" x2="14" y2="18" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Lyrics Card -->
+      <div class="fs-lyrics-card" id="fs-lyrics-card">
+        <div class="fs-lyrics-header">
+          <span class="fs-lyrics-heading">Lyrics</span>
+          <div class="fs-lyrics-actions">
+            <button type="button" class="fs-lyrics-pill-btn" id="btn-fs-lyrics-copy" title="Copy lyrics" aria-label="Copy lyrics">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
+                <polyline points="16 6 12 2 8 6" />
+                <line x1="12" y1="2" x2="12" y2="15" />
+              </svg>
+            </button>
+            <button type="button" class="fs-lyrics-pill-btn" id="btn-fs-lyrics-expand" title="Expand lyrics" aria-label="Expand lyrics">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="15 3 21 3 21 9" />
+                <polyline points="9 21 3 21 3 15" />
+                <line x1="21" y1="3" x2="14" y2="10" />
+                <line x1="3" y1="21" x2="10" y2="14" />
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="fs-lyrics-body" id="fs-lyrics-body">
+          <p class="fs-lyrics-empty">Loading lyrics...</p>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- Create Playlist Modal -->
   <div class="modal-backdrop hidden" id="playlist-modal">

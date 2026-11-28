@@ -1,15 +1,17 @@
 /**
- * SpotCloud Audio Engine
+ * Budots Audio Engine
  *
- * Primary engine: SoundCloud Embedded Player via official API:
- *   https://w.soundcloud.com/player/api.js
- *   SC.Widget(iframeElement | iframeElementID)
- *
- * Fallback engine: HTML5 <audio> for Deezer 30s preview ONLY when
- * no streamable SoundCloud track can be found for a Deezer catalog item.
+ * Engine priority:
+ *   1. Offline IndexedDB audio Blob (HTML5 <audio> + Web Audio 5-band EQ)
+ *   2. YouTube IFrame Player API (https://www.youtube.com/iframe_api) — primary
+ *      full-track engine for Deezer catalog songs, with a visible mini frame in
+ *      the bottom player bar per YouTube ToS.
+ *   3. SoundCloud Embedded Player via SC.Widget — for direct SoundCloud tracks
+ *      or automatic fallback if no embeddable YouTube match is available.
+ *   4. HTML5 <audio> for Deezer 30s preview — last-resort fallback.
  */
 
-import { SoundCloudAPI } from './api.js';
+import { SoundCloudAPI, YouTubeAPI } from './api.js';
 import { OfflineStore } from './offline.js';
 
 export const EQ_FREQUENCIES = [60, 230, 910, 3600, 14000];
@@ -25,20 +27,36 @@ export const EQ_PRESETS = {
 };
 
 export class SpotCloudPlayer extends EventTarget {
-  constructor({ iframeId = 'sc-widget-iframe', fallbackAudioId = 'fallback-audio' } = {}) {
+  constructor({
+    iframeId = 'sc-widget-iframe',
+    fallbackAudioId = 'fallback-audio',
+    ytContainerId = 'yt-iframe-container',
+  } = {}) {
     super();
     this.iframe = document.getElementById(iframeId);
     this.fallbackAudio = document.getElementById(fallbackAudioId);
+    this.ytContainerId = ytContainerId;
 
+    // YouTube IFrame Player state
+    this.ytPlayer = null;
+    this.ytReady = false;
+    this._ytCreating = false;
+    this._pendingYtVideoId = null;
+    this._ytProgressInterval = null;
+    this.activeVideoId = null;
+    this.activeYouTubeUrl = null;
+
+    // SoundCloud Widget state
     this.widget = null;
     this.scReady = false;
-    this.activeEngine = 'soundcloud'; // 'soundcloud' | 'preview' | 'offline'
+    this.activeSoundCloudUrl = null;
+
+    this.activeEngine = 'youtube'; // 'youtube' | 'soundcloud' | 'preview' | 'offline'
     this._offlineObjectUrl = null;
 
     this.currentTrack = null;
     this.candidates = [];
     this.activeCandidateIndex = -1;
-    this.activeSoundCloudUrl = null;
 
     this.isPlaying = false;
     this.isLoading = false;
@@ -68,6 +86,7 @@ export class SpotCloudPlayer extends EventTarget {
     this._scEventsBound = false;
     this._seeking = false;
 
+    this._hookYouTubeReady();
     this._initSoundCloudWidget();
     this._initFallbackAudio();
   }
@@ -76,6 +95,293 @@ export class SpotCloudPlayer extends EventTarget {
     this.dispatchEvent(new CustomEvent(type, { detail }));
   }
 
+  // ==================== YOUTUBE IFRAME PLAYER API ====================
+
+  _hookYouTubeReady() {
+    this._ytApiPromise = new Promise((resolve) => {
+      if (window.YT && window.YT.Player) {
+        resolve(true);
+        return;
+      }
+
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(poll);
+        clearTimeout(timeout);
+        resolve(ok);
+      };
+
+      const prevReady = window.onYouTubeIframeAPIReady;
+      window.onYouTubeIframeAPIReady = () => {
+        try {
+          if (typeof prevReady === 'function') prevReady();
+        } catch {
+          // Ignore
+        }
+        done(true);
+      };
+
+      const poll = setInterval(() => {
+        if (window.YT && window.YT.Player) done(true);
+      }, 150);
+
+      const timeout = setTimeout(() => done(Boolean(window.YT && window.YT.Player)), 10000);
+    });
+  }
+
+  async _waitForYouTubeApi() {
+    if (window.YT && window.YT.Player) return true;
+    const ok = await this._ytApiPromise;
+    return ok && Boolean(window.YT && window.YT.Player);
+  }
+
+  _startYtProgressLoop() {
+    this._stopYtProgressLoop();
+    this._ytProgressInterval = setInterval(() => {
+      if (this.activeEngine !== 'youtube' || !this.ytPlayer || !this.ytReady || this._seeking) {
+        return;
+      }
+      try {
+        const curSec = this.ytPlayer.getCurrentTime?.() || 0;
+        const durSec = this.ytPlayer.getDuration?.() || 0;
+        const loadedFrac = this.ytPlayer.getVideoLoadedFraction?.() || 0;
+
+        this.positionMs = Math.round(curSec * 1000);
+        if (durSec > 0) this.durationMs = Math.round(durSec * 1000);
+        this.loadedProgress = loadedFrac;
+
+        this._checkAbLoop();
+        this._emit('progress', {
+          positionMs: this.positionMs,
+          durationMs: this.durationMs,
+          loadedProgress: this.loadedProgress,
+        });
+      } catch {
+        // Ignore transient player reads
+      }
+    }, 500);
+  }
+
+  _stopYtProgressLoop() {
+    if (this._ytProgressInterval) {
+      clearInterval(this._ytProgressInterval);
+      this._ytProgressInterval = null;
+    }
+  }
+
+  _pauseYouTube() {
+    this._stopYtProgressLoop();
+    if (this.ytPlayer && this.ytReady) {
+      try {
+        this.ytPlayer.pauseVideo();
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  _createYouTubePlayer(initialVideoId) {
+    if (this._ytCreating || this.ytPlayer) return;
+    const container = document.getElementById(this.ytContainerId);
+    if (!container || !window.YT || !window.YT.Player) return;
+
+    this._ytCreating = true;
+    this._pendingYtVideoId = initialVideoId;
+
+    const playerVars = {
+      autoplay: 1,
+      controls: 0,
+      disablekb: 1,
+      modestbranding: 1,
+      rel: 0,
+      playsinline: 1,
+      enablejsapi: 1,
+    };
+    if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+      playerVars.origin = window.location.origin;
+    }
+
+    this.ytPlayer = new window.YT.Player(this.ytContainerId, {
+      height: '56',
+      width: '100',
+      videoId: initialVideoId,
+      playerVars,
+      events: {
+        onReady: () => {
+          this.ytReady = true;
+          this._ytCreating = false;
+          this._emit('yt-ready', { ready: true });
+
+          try {
+            if (this.muted || this.volume === 0) {
+              this.ytPlayer.mute();
+              this.ytPlayer.setVolume(0);
+            } else {
+              this.ytPlayer.unMute();
+              this.ytPlayer.setVolume(this.volume);
+            }
+            if (this.playbackRate && this.playbackRate !== 1) {
+              this.ytPlayer.setPlaybackRate(this.playbackRate);
+            }
+          } catch {
+            // Ignore
+          }
+
+          // If user switched tracks while YT.Player was initializing, load the latest one
+          if (this.activeEngine === 'youtube') {
+            if (this._pendingYtVideoId && this._pendingYtVideoId !== initialVideoId) {
+              try {
+                this.ytPlayer.loadVideoById(this._pendingYtVideoId);
+              } catch {
+                // Ignore
+              }
+            } else {
+              try {
+                this.ytPlayer.playVideo();
+              } catch {
+                // Ignore
+              }
+            }
+          } else {
+            this._pauseYouTube();
+          }
+        },
+        onStateChange: (event) => {
+          if (this.activeEngine !== 'youtube') return;
+          const YTState = window.YT?.PlayerState;
+          if (!YTState) return;
+
+          if (event.data === YTState.PLAYING) {
+            this.isPlaying = true;
+            this.isLoading = false;
+            try {
+              const durSec = this.ytPlayer.getDuration?.() || 0;
+              if (durSec > 0) this.durationMs = Math.round(durSec * 1000);
+              if (this.playbackRate && this.playbackRate !== 1) {
+                this.ytPlayer.setPlaybackRate(this.playbackRate);
+              }
+            } catch {
+              // Ignore
+            }
+            this._startYtProgressLoop();
+            this._emit('state', this.getState());
+          } else if (event.data === YTState.PAUSED) {
+            this.isPlaying = false;
+            this.isLoading = false;
+            this._stopYtProgressLoop();
+            this._emit('state', this.getState());
+          } else if (event.data === YTState.BUFFERING) {
+            this.isLoading = true;
+            this._emit('state', this.getState());
+          } else if (event.data === YTState.ENDED) {
+            this.isPlaying = false;
+            this.isLoading = false;
+            this._stopYtProgressLoop();
+            this._emit('state', this.getState());
+            this._emit('ended');
+          } else if (event.data === YTState.CUED) {
+            this.isLoading = false;
+            this._emit('state', this.getState());
+          }
+        },
+        onError: (event) => {
+          if (this.activeEngine !== 'youtube') return;
+          this._handleYouTubeError(event?.data);
+        },
+      },
+    });
+  }
+
+  async _handleYouTubeError(errorCode) {
+    this._stopYtProgressLoop();
+    const reqId = this._requestId;
+
+    // Error 101 / 150 = video owner disabled embedding, 100 = removed/private -> try next candidate
+    const nextIdx = this.activeCandidateIndex + 1;
+    if (nextIdx < this.candidates.length && this.candidates[nextIdx]?.videoId) {
+      this._emit('info', {
+        message: 'Trying alternate YouTube match...',
+        variant: 'default',
+      });
+      this.loadYouTubeCandidate(nextIdx, reqId);
+      return;
+    }
+
+    // All YouTube candidates failed -> gracefully fall back to SoundCloud / Deezer preview
+    console.warn('[YouTube error]', errorCode, 'Falling back to SoundCloud/Preview');
+    await this._fallbackToSoundCloudOrPreview(this.currentTrack, reqId);
+  }
+
+  async loadYouTubeCandidate(index, expectedReqId = null) {
+    if (expectedReqId !== null && expectedReqId !== this._requestId) return;
+    const candidate = this.candidates[index];
+    if (!candidate || !candidate.videoId) return;
+
+    const reqId = expectedReqId ?? this._requestId;
+
+    this._stopFallbackAudio();
+    this._pauseSoundCloud();
+    this._stopYtProgressLoop();
+
+    this.activeEngine = 'youtube';
+    this.activeCandidateIndex = index;
+    this.activeVideoId = candidate.videoId;
+    this.activeYouTubeUrl =
+      candidate.permalinkUrl || `https://www.youtube.com/watch?v=${candidate.videoId}`;
+    this.activeSoundCloudUrl = null;
+    this.isLoading = true;
+    this.isPlaying = false;
+    this.positionMs = 0;
+    this.durationMs = candidate.durationMs || (this.currentTrack?.durationSec || 0) * 1000;
+    this.loadedProgress = 0;
+
+    // Emit state first so the visible mini YouTube frame unhides in #player-bar before mounting
+    this._emit('state', this.getState());
+
+    const apiReady = await this._waitForYouTubeApi();
+    if (reqId !== this._requestId) return;
+
+    if (!apiReady) {
+      await this._fallbackToSoundCloudOrPreview(this.currentTrack, reqId);
+      return;
+    }
+
+    this._pendingYtVideoId = candidate.videoId;
+
+    if (!this.ytPlayer && !this._ytCreating) {
+      this._createYouTubePlayer(candidate.videoId);
+    } else if (this.ytPlayer && this.ytReady) {
+      try {
+        this.ytPlayer.loadVideoById(candidate.videoId);
+        if (this.muted || this.volume === 0) {
+          this.ytPlayer.mute();
+          this.ytPlayer.setVolume(0);
+        } else {
+          this.ytPlayer.unMute();
+          this.ytPlayer.setVolume(this.volume);
+        }
+        if (this.playbackRate && this.playbackRate !== 1) {
+          this.ytPlayer.setPlaybackRate(this.playbackRate);
+        }
+      } catch {
+        this._handleYouTubeError(-1);
+        return;
+      }
+    }
+
+    // Clear loading spinner if mobile browser requires a tap to start playback
+    setTimeout(() => {
+      if (reqId === this._requestId && this.activeEngine === 'youtube' && this.isLoading) {
+        this.isLoading = false;
+        this._emit('state', this.getState());
+      }
+    }, 3200);
+  }
+
+  // ==================== SOUNDCLOUD WIDGET ====================
+
   _initSoundCloudWidget() {
     const tryBind = () => {
       if (!window.SC || !window.SC.Widget || !this.iframe) {
@@ -83,7 +389,6 @@ export class SpotCloudPlayer extends EventTarget {
       }
       if (this.widget) return true;
 
-      // Official SC.Widget(iframeElement | iframeElementID) initialization
       this.widget = window.SC.Widget(this.iframe);
       const Events = window.SC.Widget.Events;
 
@@ -147,7 +452,6 @@ export class SpotCloudPlayer extends EventTarget {
     };
 
     if (!tryBind()) {
-      // Wait briefly in case api.js is still finishing load
       let attempts = 0;
       const poll = setInterval(() => {
         attempts += 1;
@@ -231,18 +535,16 @@ export class SpotCloudPlayer extends EventTarget {
   }
 
   async _handleSoundCloudError() {
-    // Try next SoundCloud candidate automatically if available
     const nextIdx = this.activeCandidateIndex + 1;
-    if (nextIdx < this.candidates.length) {
+    if (nextIdx < this.candidates.length && this.candidates[nextIdx]?.permalinkUrl) {
       this._emit('info', {
         message: 'Trying alternate SoundCloud match...',
         variant: 'sc',
       });
-      this.loadCandidate(nextIdx);
+      this.loadSoundCloudCandidate(nextIdx);
       return;
     }
 
-    // Fallback to Deezer preview if available
     if (this.currentTrack?.previewUrl) {
       this._playDeezerPreview(this.currentTrack);
       return;
@@ -251,13 +553,42 @@ export class SpotCloudPlayer extends EventTarget {
     this.isLoading = false;
     this.isPlaying = false;
     this._emit('state', this.getState());
-    this._emit('error', { message: 'Could not play this track on SoundCloud.' });
+    this._emit('error', { message: 'Could not play this track.' });
+  }
+
+  async _fallbackToSoundCloudOrPreview(track, reqId) {
+    if (!track || reqId !== this._requestId) return;
+
+    try {
+      const result = await SoundCloudAPI.resolveForTrack(track, 6);
+      if (reqId !== this._requestId) return;
+      const matches = Array.isArray(result.tracks) ? result.tracks : [];
+      if (matches.length > 0 && this.widget) {
+        this.candidates = matches;
+        this.loadSoundCloudCandidate(0, reqId);
+        return;
+      }
+    } catch (err) {
+      if (reqId !== this._requestId) return;
+      console.warn('[SoundCloud fallback failed]', err.message);
+    }
+
+    if (reqId !== this._requestId) return;
+    if (track.previewUrl) {
+      this._playDeezerPreview(track);
+    } else {
+      this.isLoading = false;
+      this._emit('state', this.getState());
+      this._emit('error', { message: `No playable stream found for "${track.title}".` });
+    }
   }
 
   getState() {
     return {
       track: this.currentTrack,
       activeEngine: this.activeEngine,
+      activeVideoId: this.activeVideoId,
+      activeYouTubeUrl: this.activeYouTubeUrl,
       activeSoundCloudUrl: this.activeSoundCloudUrl,
       candidates: this.candidates,
       activeCandidateIndex: this.activeCandidateIndex,
@@ -267,12 +598,13 @@ export class SpotCloudPlayer extends EventTarget {
       durationMs: this.durationMs,
       volume: this.volume,
       muted: this.muted,
+      ytReady: this.ytReady,
       scReady: this.scReady,
     };
   }
 
   /**
-   * Load and play any unified track (Deezer catalog item OR direct SoundCloud track).
+   * Load and play any unified track (Deezer catalog item, YouTube item, OR direct SoundCloud track).
    */
   async playTrack(track) {
     if (!track) return;
@@ -286,11 +618,14 @@ export class SpotCloudPlayer extends EventTarget {
     this.loadedProgress = 0;
     this.candidates = [];
     this.activeCandidateIndex = -1;
+    this.activeVideoId = null;
+    this.activeYouTubeUrl = null;
     this.activeSoundCloudUrl = null;
     this.clearAbLoop(false);
 
     this._stopFallbackAudio();
     this._pauseSoundCloud();
+    this._pauseYouTube();
     this._emit('state', this.getState());
 
     // Case 0: Play directly from IndexedDB Offline storage if downloaded!
@@ -305,7 +640,6 @@ export class SpotCloudPlayer extends EventTarget {
       // Fall through to online playback
     }
 
-    // If completely offline and not downloaded, inform user clearly
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       this.isLoading = false;
       this._emit('state', this.getState());
@@ -315,7 +649,26 @@ export class SpotCloudPlayer extends EventTarget {
       return;
     }
 
-    // Case 1: Track already has a direct SoundCloud URL
+    // Case 1: Track already has a direct YouTube videoId
+    if (track.videoId || track.youtubeVideoId) {
+      const vid = track.videoId || track.youtubeVideoId;
+      this.candidates = [
+        {
+          id: vid,
+          videoId: vid,
+          source: 'youtube',
+          title: track.title,
+          artist: track.artist,
+          artwork: track.cover,
+          permalinkUrl: `https://www.youtube.com/watch?v=${vid}`,
+          durationMs: this.durationMs,
+        },
+      ];
+      this.loadYouTubeCandidate(0, reqId);
+      return;
+    }
+
+    // Case 2: Track already has a direct SoundCloud URL
     if (track.soundcloudUrl) {
       this.candidates = [
         {
@@ -327,48 +680,57 @@ export class SpotCloudPlayer extends EventTarget {
           policy: track.policy || 'ALLOW',
         },
       ];
-      this.loadCandidate(0, reqId);
+      this.loadSoundCloudCandidate(0, reqId);
       return;
     }
 
-    // Case 2: Track came from Deezer DB — resolve matching SoundCloud streams
+    // Case 3: Track came from Deezer DB — resolve full-length YouTube stream first!
     try {
-      const result = await SoundCloudAPI.resolveForTrack(track, 6);
-      if (reqId !== this._requestId) return; // Superseded by newer click
+      const result = await YouTubeAPI.resolveForTrack(track, 6);
+      if (reqId !== this._requestId) return;
 
       const matches = Array.isArray(result.tracks) ? result.tracks : [];
-      if (matches.length > 0 && this.widget) {
+      if (matches.length > 0) {
         this.candidates = matches;
-        this.loadCandidate(0, reqId);
+        this.loadYouTubeCandidate(0, reqId);
         return;
       }
     } catch (err) {
       if (reqId !== this._requestId) return;
-      console.warn('[SoundCloud resolve failed]', err.message);
+      console.warn('[YouTube resolve failed]', err.message);
     }
 
-    // Case 3: Graceful fallback to Deezer 30s preview if no SoundCloud match found
-    if (reqId !== this._requestId) return;
-    if (track.previewUrl) {
-      this._playDeezerPreview(track);
-    } else {
-      this.isLoading = false;
-      this._emit('state', this.getState());
-      this._emit('error', { message: `No playable SoundCloud match found for "${track.title}".` });
+    // Case 4: Fallback to SoundCloud -> Deezer 30s preview
+    await this._fallbackToSoundCloudOrPreview(track, reqId);
+  }
+
+  /**
+   * Load a specific resolved candidate (YouTube or SoundCloud) by index.
+   */
+  loadCandidate(index, expectedReqId = null) {
+    const candidate = this.candidates[index];
+    if (!candidate) return;
+    if (candidate.videoId) {
+      this.loadYouTubeCandidate(index, expectedReqId);
+    } else if (candidate.permalinkUrl) {
+      this.loadSoundCloudCandidate(index, expectedReqId);
     }
   }
 
   /**
    * Load a specific SoundCloud candidate by index into SC.Widget.
    */
-  loadCandidate(index, expectedReqId = null) {
+  loadSoundCloudCandidate(index, expectedReqId = null) {
     if (expectedReqId !== null && expectedReqId !== this._requestId) return;
     const candidate = this.candidates[index];
     if (!candidate || !candidate.permalinkUrl) return;
 
     this._stopFallbackAudio();
+    this._pauseYouTube();
     this.activeEngine = 'soundcloud';
     this.activeCandidateIndex = index;
+    this.activeVideoId = null;
+    this.activeYouTubeUrl = null;
     this.activeSoundCloudUrl = candidate.permalinkUrl;
     this.isLoading = true;
     this.positionMs = 0;
@@ -407,9 +769,7 @@ export class SpotCloudPlayer extends EventTarget {
           if (ms && ms > 0) this.durationMs = ms;
           this._emit('state', this.getState());
         });
-        // Ensure playback starts smoothly
         this.widget.play();
-        // Clear loading indicator even if browser blocks autoplay until user interacts
         setTimeout(() => {
           if (reqId === this._requestId && this.isLoading) {
             this.isLoading = false;
@@ -499,6 +859,7 @@ export class SpotCloudPlayer extends EventTarget {
 
   _playOfflineBlob(record) {
     this._pauseSoundCloud();
+    this._pauseYouTube();
     this._stopFallbackAudio();
     this._ensureWebAudioEq();
     if (this._audioCtx && this._audioCtx.state === 'suspended') {
@@ -506,6 +867,8 @@ export class SpotCloudPlayer extends EventTarget {
     }
 
     this.activeEngine = 'offline';
+    this.activeVideoId = null;
+    this.activeYouTubeUrl = null;
     this.activeSoundCloudUrl = record.soundcloudUrl || null;
     this.isLoading = true;
     this.positionMs = 0;
@@ -524,14 +887,17 @@ export class SpotCloudPlayer extends EventTarget {
 
   _playDeezerPreview(track) {
     this._pauseSoundCloud();
+    this._pauseYouTube();
     this.activeEngine = 'preview';
+    this.activeVideoId = null;
+    this.activeYouTubeUrl = null;
     this.activeSoundCloudUrl = null;
     this.isLoading = true;
     this.positionMs = 0;
     this.durationMs = 30000;
     this._emit('state', this.getState());
     this._emit('info', {
-      message: 'Playing 30s Deezer preview (no full SoundCloud stream matched)',
+      message: 'Playing 30s Deezer preview (no full YouTube/SoundCloud stream matched)',
       variant: 'default',
     });
 
@@ -547,7 +913,14 @@ export class SpotCloudPlayer extends EventTarget {
   restartTrack() {
     if (!this.currentTrack) return;
     this.positionMs = 0;
-    if (this.activeEngine === 'soundcloud' && this.widget) {
+    if (this.activeEngine === 'youtube' && this.ytPlayer && this.ytReady) {
+      try {
+        this.ytPlayer.seekTo(0, true);
+        this.ytPlayer.playVideo();
+      } catch {
+        // Ignore
+      }
+    } else if (this.activeEngine === 'soundcloud' && this.widget) {
       this.widget.seekTo(0);
       this.widget.play();
     } else if (
@@ -591,6 +964,13 @@ export class SpotCloudPlayer extends EventTarget {
     this.playbackRate = clamped;
     if (this.fallbackAudio) {
       this.fallbackAudio.playbackRate = clamped;
+    }
+    if (this.ytPlayer && this.ytReady) {
+      try {
+        this.ytPlayer.setPlaybackRate(clamped);
+      } catch {
+        // Ignore
+      }
     }
   }
 
@@ -640,7 +1020,17 @@ export class SpotCloudPlayer extends EventTarget {
   togglePlay() {
     if (!this.currentTrack) return;
 
-    if (this.activeEngine === 'soundcloud' && this.widget) {
+    if (this.activeEngine === 'youtube' && this.ytPlayer && this.ytReady) {
+      try {
+        if (this.isPlaying) {
+          this.ytPlayer.pauseVideo();
+        } else {
+          this.ytPlayer.playVideo();
+        }
+      } catch {
+        // Ignore
+      }
+    } else if (this.activeEngine === 'soundcloud' && this.widget) {
       this.widget.toggle();
     } else if (
       (this.activeEngine === 'preview' || this.activeEngine === 'offline') &&
@@ -656,7 +1046,13 @@ export class SpotCloudPlayer extends EventTarget {
 
   play() {
     if (!this.currentTrack) return;
-    if (this.activeEngine === 'soundcloud' && this.widget) {
+    if (this.activeEngine === 'youtube' && this.ytPlayer && this.ytReady) {
+      try {
+        this.ytPlayer.playVideo();
+      } catch {
+        // Ignore
+      }
+    } else if (this.activeEngine === 'soundcloud' && this.widget) {
       this.widget.play();
     } else if (
       (this.activeEngine === 'preview' || this.activeEngine === 'offline') &&
@@ -667,7 +1063,9 @@ export class SpotCloudPlayer extends EventTarget {
   }
 
   pause() {
-    if (this.activeEngine === 'soundcloud' && this.widget) {
+    if (this.activeEngine === 'youtube') {
+      this._pauseYouTube();
+    } else if (this.activeEngine === 'soundcloud' && this.widget) {
       this.widget.pause();
     } else if (
       (this.activeEngine === 'preview' || this.activeEngine === 'offline') &&
@@ -687,7 +1085,13 @@ export class SpotCloudPlayer extends EventTarget {
     const targetMs = Math.round(clamped * this.durationMs);
     this.positionMs = targetMs;
 
-    if (this.activeEngine === 'soundcloud' && this.widget) {
+    if (this.activeEngine === 'youtube' && this.ytPlayer && this.ytReady) {
+      try {
+        this.ytPlayer.seekTo(targetMs / 1000, true);
+      } catch {
+        // Ignore
+      }
+    } else if (this.activeEngine === 'soundcloud' && this.widget) {
       this.widget.seekTo(targetMs);
     } else if (
       (this.activeEngine === 'preview' || this.activeEngine === 'offline') &&
@@ -715,6 +1119,19 @@ export class SpotCloudPlayer extends EventTarget {
     this.muted = clamped === 0;
     if (clamped > 0) this.prevVolume = clamped;
 
+    if (this.ytPlayer && this.ytReady) {
+      try {
+        if (clamped === 0) {
+          this.ytPlayer.mute();
+          this.ytPlayer.setVolume(0);
+        } else {
+          this.ytPlayer.unMute();
+          this.ytPlayer.setVolume(clamped);
+        }
+      } catch {
+        // Ignore
+      }
+    }
     if (this.widget) {
       try {
         this.widget.setVolume(clamped);

@@ -262,7 +262,68 @@ export const DeezerAPI = {
   },
 };
 
-// ==================== SOUNDCLOUD RESOLVER METHODS ====================
+// ==================== SOUNDCLOUD & YOUTUBE RESOLVER METHODS ====================
+
+export const YouTubeAPI = {
+  /**
+   * Resolve best YouTube video candidates for a Deezer track (artist + title).
+   */
+  async resolveForTrack(track, limit = 6) {
+    const qs = new URLSearchParams({
+      title: track.title || '',
+      artist: track.artist || '',
+      duration: String(track.durationSec || ''),
+      limit: String(limit),
+    });
+    const res = await fetchSoundCloudBackend(`/api/youtube/resolve?${qs.toString()}`);
+    return res || { query: `${track.artist} ${track.title}`, count: 0, tracks: [] };
+  },
+
+  /**
+   * Direct YouTube search.
+   */
+  async search(q, limit = 12) {
+    const qs = new URLSearchParams({ q, limit: String(limit) });
+    const res = await fetchSoundCloudBackend(`/api/youtube/search?${qs.toString()}`);
+    return res || { query: q, count: 0, tracks: [] };
+  },
+};
+
+export const LyricsAPI = {
+  /**
+   * Fetch synced / plain lyrics for a track via backend (or direct lrclib.net fallback).
+   */
+  async getForTrack(track) {
+    if (!track || !track.title) return { found: false, syncedLyrics: '', plainLyrics: '' };
+    const qs = new URLSearchParams({
+      title: track.title || '',
+      artist: track.artist || '',
+    });
+    const backendRes = await fetchSoundCloudBackend(`/api/lyrics?${qs.toString()}`);
+    if (backendRes) return backendRes;
+
+    try {
+      const cleanTitle = String(track.title || '')
+        .replace(/\s*[\(\[].*?[\)\]]\s*/g, ' ')
+        .trim();
+      const q = `${track.artist || ''} ${cleanTitle}`.trim();
+      const list = await fetchJson(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`);
+      if (Array.isArray(list) && list.length) {
+        const hit = list.find((x) => x?.syncedLyrics) || list.find((x) => x?.plainLyrics);
+        if (hit) {
+          return {
+            found: true,
+            syncedLyrics: hit.syncedLyrics || '',
+            plainLyrics: hit.plainLyrics || '',
+          };
+        }
+      }
+    } catch {
+      // Ignore lyrics fallback failure
+    }
+    return { found: false, syncedLyrics: '', plainLyrics: '' };
+  },
+};
 
 export const SoundCloudAPI = {
   /**

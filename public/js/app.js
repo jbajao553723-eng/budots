@@ -1,6 +1,7 @@
 import {
   DeezerAPI,
   SoundCloudAPI,
+  LyricsAPI,
   normalizeDeezerTrack,
   normalizeSoundCloudTrack,
 } from './api.js';
@@ -151,6 +152,7 @@ const state = {
 const player = new SpotCloudPlayer({
   iframeId: 'sc-widget-iframe',
   fallbackAudioId: 'fallback-audio',
+  ytContainerId: 'yt-iframe-container',
 });
 player.setVolume(saved.volume);
 
@@ -268,7 +270,45 @@ const els = {
   queueUpcoming: document.getElementById('queue-upcoming'),
   btnClearQueue: document.getElementById('btn-clear-queue'),
 
+  // Full-Screen Now Playing Sheet
+  fsPlayer: document.getElementById('fs-player'),
+  fsDragHandle: document.getElementById('fs-drag-handle'),
+  btnFsClose: document.getElementById('btn-fs-close'),
+  fsContextTitle: document.getElementById('fs-context-title'),
+  btnFsMore: document.getElementById('btn-fs-more'),
+  fsArtWrap: document.getElementById('fs-art-wrap'),
+  fsArt: document.getElementById('fs-art'),
+  fsArtEmpty: document.getElementById('fs-art-empty'),
+  fsTitle: document.getElementById('fs-title'),
+  fsArtist: document.getElementById('fs-artist'),
+  btnFsAddPl: document.getElementById('btn-fs-add-pl'),
+  btnFsLike: document.getElementById('btn-fs-like'),
+  fsProgressSlider: document.getElementById('fs-progress-slider'),
+  fsProgressBuffer: document.getElementById('fs-progress-buffer'),
+  fsProgressFill: document.getElementById('fs-progress-fill'),
+  fsProgressThumb: document.getElementById('fs-progress-thumb'),
+  fsTimeCurrent: document.getElementById('fs-time-current'),
+  fsTimeRemaining: document.getElementById('fs-time-remaining'),
+  btnFsShuffle: document.getElementById('btn-fs-shuffle'),
+  btnFsPrev: document.getElementById('btn-fs-prev'),
+  btnFsPlayPause: document.getElementById('btn-fs-play-pause'),
+  fsPlaySpinner: document.getElementById('fs-play-spinner'),
+  btnFsNext: document.getElementById('btn-fs-next'),
+  btnFsRepeat: document.getElementById('btn-fs-repeat'),
+  fsRepeatOneBadge: document.getElementById('fs-repeat-one-badge'),
+  btnFsDevice: document.getElementById('btn-fs-device'),
+  fsDeviceLabel: document.getElementById('fs-device-label'),
+  btnFsDownload: document.getElementById('btn-fs-download'),
+  btnFsShare: document.getElementById('btn-fs-share'),
+  btnFsQueue: document.getElementById('btn-fs-queue'),
+  fsLyricsCard: document.getElementById('fs-lyrics-card'),
+  fsLyricsBody: document.getElementById('fs-lyrics-body'),
+  btnFsLyricsCopy: document.getElementById('btn-fs-lyrics-copy'),
+  btnFsLyricsExpand: document.getElementById('btn-fs-lyrics-expand'),
+
   // Bottom Player Bar
+  ytMiniWrap: document.getElementById('yt-mini-wrap'),
+  playerTrackInfo: document.querySelector('.player-track-info'),
   playerArtWrap: document.getElementById('player-art-wrap'),
   playerArt: document.getElementById('player-art'),
   playerArtEmpty: document.getElementById('player-art-empty'),
@@ -337,7 +377,10 @@ function syncWidgetOverlayPosition() {
   const isVisible =
     state.rightPanelOpen &&
     state.rightPanelTab === 'nowplaying' &&
+    player.activeEngine === 'soundcloud' &&
     !els.rightPanel.classList.contains('collapsed');
+
+  slot.classList.toggle('hidden', player.activeEngine !== 'soundcloud');
 
   if (!isVisible) {
     host.classList.add('offscreen');
@@ -473,16 +516,37 @@ function refreshVisibleLikeButtons() {
 
 // ==================== PLAYBACK & QUEUE ====================
 
-function playTrackFromList(tracks, startIndex = 0) {
+function getPlaybackContextLabel(track) {
+  const { name, params } = state.currentRoute || {};
+  if (name === 'liked') return 'Liked Songs';
+  if (name === 'recent') return 'Recently Played';
+  if (name === 'downloads') return 'Offline Downloads';
+  if (name === 'custom-playlist') {
+    const pl = state.playlists.find((p) => p.id === params?.id);
+    if (pl?.name) return pl.name;
+  }
+  if (name === 'genre' && params?.name) return params.name;
+  if (name === 'search' && state.searchQuery) return `Search · ${state.searchQuery}`;
+  if (name === 'soundcloud') return 'SoundCloud';
+  const heading = els.mainContent?.querySelector('.detail-title')?.textContent?.trim();
+  if (heading && (name === 'album' || name === 'playlist' || name === 'artist')) return heading;
+  return track?.album || 'Budots';
+}
+
+function playTrackFromList(tracks, startIndex = 0, { openSheet = true } = {}) {
   if (!Array.isArray(tracks) || !tracks.length) return;
   const idx = Math.max(0, Math.min(tracks.length - 1, startIndex));
   state.queue = tracks.map((t) => ({ ...t }));
   state.queueIndex = idx;
   const target = state.queue[idx];
+  state.playbackContextLabel = getPlaybackContextLabel(target);
   recordRecentTrack(target);
   player.playTrack(target);
   renderQueuePanel();
   highlightPlayingRows();
+  if (openSheet) {
+    openFullScreenPlayer();
+  }
 }
 
 function addToQueue(track) {
@@ -642,6 +706,7 @@ function updatePlayerUI(pState) {
   const {
     track,
     activeEngine,
+    activeYouTubeUrl,
     activeSoundCloudUrl,
     candidates,
     activeCandidateIndex,
@@ -649,6 +714,11 @@ function updatePlayerUI(pState) {
     isLoading,
     durationMs,
   } = pState;
+
+  // Keep the mini YouTube video frame visible in the bottom player bar per YouTube ToS whenever YouTube is active
+  const showYtMini = Boolean(track && activeEngine === 'youtube');
+  els.ytMiniWrap?.classList.toggle('hidden', !showYtMini);
+  els.playerArtWrap?.classList.toggle('hidden', showYtMini);
 
   // Transport play/pause/loading icon
   const playIcon = els.btnPlayPause.querySelector('.icon-play');
@@ -658,18 +728,23 @@ function updatePlayerUI(pState) {
   els.playSpinner.classList.toggle('hidden', !isLoading);
 
   // Topbar Engine Pill
-  els.scStatusDot.classList.toggle('playing', isPlaying && (activeEngine === 'soundcloud' || activeEngine === 'offline'));
+  els.scStatusDot.classList.toggle(
+    'playing',
+    isPlaying && (activeEngine === 'youtube' || activeEngine === 'soundcloud' || activeEngine === 'offline')
+  );
   els.scStatusDot.classList.toggle('preview', activeEngine === 'preview');
   if (isLoading) {
     els.scStatusLabel.textContent = 'Loading...';
   } else if (track && activeEngine === 'offline') {
     els.scStatusLabel.textContent = isPlaying ? 'Offline Playing' : 'Offline Ready';
+  } else if (track && activeEngine === 'youtube') {
+    els.scStatusLabel.textContent = isPlaying ? 'YouTube Playing' : 'YouTube Paused';
   } else if (track && activeEngine === 'soundcloud') {
     els.scStatusLabel.textContent = isPlaying ? 'SC.Widget Playing' : 'SC.Widget Paused';
   } else if (track && activeEngine === 'preview') {
     els.scStatusLabel.textContent = 'Deezer 30s Preview';
   } else {
-    els.scStatusLabel.textContent = 'SC.Widget';
+    els.scStatusLabel.textContent = 'YouTube Player';
   }
 
   if (track) {
@@ -688,12 +763,14 @@ function updatePlayerUI(pState) {
     }
 
     els.playerSourceTag.classList.remove('hidden');
+    els.playerSourceTag.classList.remove('preview', 'yt');
     if (activeEngine === 'offline') {
       els.playerSourceTag.textContent = 'OFFLINE';
-      els.playerSourceTag.classList.remove('preview');
+    } else if (activeEngine === 'youtube') {
+      els.playerSourceTag.textContent = 'YT';
+      els.playerSourceTag.classList.add('yt');
     } else if (activeEngine === 'soundcloud') {
       els.playerSourceTag.textContent = 'SC';
-      els.playerSourceTag.classList.remove('preview');
     } else {
       els.playerSourceTag.textContent = '30s';
       els.playerSourceTag.classList.add('preview');
@@ -720,13 +797,19 @@ function updatePlayerUI(pState) {
     els.npEngineBadge.textContent =
       activeEngine === 'offline'
         ? 'Offline Storage'
-        : activeEngine === 'soundcloud'
-          ? 'SC.Widget'
-          : '30s Preview';
+        : activeEngine === 'youtube'
+          ? 'YouTube IFrame'
+          : activeEngine === 'soundcloud'
+            ? 'SC.Widget'
+            : '30s Preview';
 
     if (activeEngine === 'offline') {
       els.scOpenExternal.classList.add('hidden');
       els.scWidgetHint.textContent = 'Playing locally from IndexedDB offline storage (works with no internet).';
+    } else if (activeEngine === 'youtube' && activeYouTubeUrl) {
+      els.scOpenExternal.href = activeYouTubeUrl;
+      els.scOpenExternal.classList.remove('hidden');
+      els.scWidgetHint.innerHTML = `Streaming full track via <code>YT.Player</code> (mini video visible in bottom player bar).`;
     } else if (activeSoundCloudUrl) {
       els.scOpenExternal.href = activeSoundCloudUrl;
       els.scOpenExternal.classList.remove('hidden');
@@ -735,7 +818,7 @@ function updatePlayerUI(pState) {
       els.scOpenExternal.classList.add('hidden');
       if (activeEngine === 'preview') {
         els.scWidgetHint.textContent =
-          'Playing 30s Deezer preview (no full SoundCloud stream matched).';
+          'Playing 30s Deezer preview (no full YouTube/SoundCloud stream matched).';
       }
     }
 
@@ -763,6 +846,7 @@ function updatePlayerUI(pState) {
   }
 
   highlightPlayingRows();
+  syncFullScreenPlayerUI(pState);
   requestAnimationFrame(syncWidgetOverlayPosition);
 }
 
@@ -777,6 +861,18 @@ function updateProgressUI({ positionMs, durationMs, loadedProgress }) {
   els.progressThumb.style.left = `${pct}%`;
   els.progressBuffer.style.width = `${bufPct}%`;
   els.progressSlider.setAttribute('aria-valuenow', String(Math.round(pct)));
+
+  // Sync full-screen Now Playing scrubber & synced lyrics highlight
+  if (els.fsProgressFill) {
+    els.fsProgressFill.style.width = `${pct}%`;
+    els.fsProgressThumb.style.left = `${pct}%`;
+    els.fsProgressBuffer.style.width = `${bufPct}%`;
+    els.fsProgressSlider?.setAttribute('aria-valuenow', String(Math.round(pct)));
+    els.fsTimeCurrent.textContent = formatMs(positionMs);
+    const remMs = Math.max(0, dur - positionMs);
+    els.fsTimeRemaining.textContent = dur > 0 ? `-${formatMs(remMs)}` : '-0:00';
+  }
+  syncActiveLyricLine(positionMs);
 }
 
 function updateVolumeUI({ volume, muted }) {
@@ -805,9 +901,14 @@ player.addEventListener('volume', (e) => {
 player.addEventListener('ended', () => playNextTrack(true));
 player.addEventListener('info', (e) => showToast(e.detail.message, e.detail.variant || 'default'));
 player.addEventListener('error', (e) => showToast(e.detail.message, 'error'));
-player.addEventListener('sc-ready', () => {
+player.addEventListener('yt-ready', () => {
   if (!player.currentTrack) {
-    els.scStatusLabel.textContent = 'SC.Widget Ready';
+    els.scStatusLabel.textContent = 'YouTube Ready';
+  }
+});
+player.addEventListener('sc-ready', () => {
+  if (!player.currentTrack && !player.ytReady) {
+    els.scStatusLabel.textContent = 'YouTube Player';
   }
 });
 
@@ -2510,6 +2611,7 @@ els.btnPrev.addEventListener('click', () => playPrevTrack());
 els.btnShuffle.addEventListener('click', () => {
   state.shuffle = !state.shuffle;
   els.btnShuffle.classList.toggle('active', state.shuffle);
+  els.btnFsShuffle?.classList.toggle('active', state.shuffle);
   showToast(state.shuffle ? 'Shuffle on' : 'Shuffle off');
 });
 
@@ -2531,7 +2633,16 @@ els.playerArtist.addEventListener('click', () => {
 });
 
 els.playerArtWrap.addEventListener('click', () => {
-  setRightPanel(!(state.rightPanelOpen && state.rightPanelTab === 'nowplaying'), 'nowplaying');
+  if (player.currentTrack) {
+    openFullScreenPlayer();
+  } else {
+    setRightPanel(!(state.rightPanelOpen && state.rightPanelTab === 'nowplaying'), 'nowplaying');
+  }
+});
+
+els.playerTrackInfo?.addEventListener('click', (e) => {
+  if (e.target.closest('#player-artist') && player.currentTrack?.artistId) return;
+  if (player.currentTrack) openFullScreenPlayer();
 });
 
 // Right Panel Controls
@@ -2553,13 +2664,14 @@ document.querySelectorAll('.rp-tab').forEach((btn) => {
   btn.addEventListener('click', () => setRightPanel(true, btn.dataset.rpTab));
 });
 
-// SoundCloud Alternate Candidate Click
+// Alternate Candidate Click (YouTube or SoundCloud)
 els.scCandidatesList.addEventListener('click', (e) => {
   const item = e.target.closest('[data-sc-cand]');
   if (!item) return;
   const idx = Number(item.dataset.scCand);
+  const cand = player.candidates?.[idx];
   player.loadCandidate(idx);
-  showToast('Switched SoundCloud version', 'sc');
+  showToast(cand?.videoId ? 'Switched YouTube version' : 'Switched SoundCloud version', cand?.videoId ? 'default' : 'sc');
 });
 
 // Queue Item Click
@@ -2668,6 +2780,13 @@ document.addEventListener('keydown', (e) => {
   }
 
   if (e.key === 'Escape') {
+    if (els.fsLyricsCard?.classList.contains('expanded')) {
+      els.fsLyricsCard.classList.remove('expanded');
+      return;
+    }
+    if (els.fsPlayer && !els.fsPlayer.classList.contains('hidden')) {
+      closeFullScreenPlayer();
+    }
     closePlaylistModal();
     closeAddToPlaylistModal();
     closeInstallModal();
@@ -3351,6 +3470,8 @@ function setLoopMode(mode, notify = false) {
 
   els.btnRepeat?.classList.toggle('active', valid !== 'off');
   els.repeatOneBadge?.classList.toggle('hidden', valid !== 'one');
+  els.btnFsRepeat?.classList.toggle('active', valid !== 'off');
+  els.fsRepeatOneBadge?.classList.toggle('hidden', valid !== 'one');
 
   const label = valid === 'off' ? 'Loop: Off' : valid === 'all' ? 'Loop: Queue' : 'Loop: Song';
   if (els.btnRepeat) els.btnRepeat.title = label;
@@ -3412,7 +3533,10 @@ function updateEqEngineNote() {
     els.eqEngineStatus.textContent = 'Live 5-Band Web Audio EQ Active';
     els.btnEqSaveOffline.classList.add('hidden');
   } else if (player.currentTrack) {
-    els.eqEngineStatus.textContent = 'EQ DSP applies to Offline audio (SoundCloud iframe is sandboxed)';
+    els.eqEngineStatus.textContent =
+      eng === 'youtube'
+        ? 'EQ DSP applies to Offline audio (YouTube iframe is sandboxed)'
+        : 'EQ DSP applies to Offline audio (SoundCloud iframe is sandboxed)';
     els.btnEqSaveOffline.classList.remove('hidden');
   } else {
     els.eqEngineStatus.textContent = '5-Band Web Audio Equalizer';
@@ -3791,6 +3915,7 @@ function enterBudotsApp(username) {
 
 function logoutBudotsApp() {
   player.pause();
+  closeFullScreenPlayer();
   setRightPanel(false);
   closeMobileSidebar();
   try {
@@ -3846,6 +3971,362 @@ els.loginForm?.addEventListener('submit', (e) => {
 
 els.btnLogout?.addEventListener('click', logoutBudotsApp);
 els.btnMobileLogout?.addEventListener('click', logoutBudotsApp);
+
+// ==================== FULL-SCREEN NOW PLAYING SHEET & SYNCED LYRICS ====================
+
+const fsLyricsState = {
+  trackUid: null,
+  lines: [], // [{ timeMs: number | null, text: string }]
+  plainText: '',
+  activeIndex: -1,
+};
+
+function parseLrcLyrics(lrc) {
+  if (!lrc) return [];
+  const out = [];
+  const lines = String(lrc).split(/\r?\n/);
+  for (const raw of lines) {
+    const matches = [...raw.matchAll(/\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g)];
+    const text = raw.replace(/\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g, '').trim();
+    if (!matches.length) continue;
+    for (const m of matches) {
+      const min = Number(m[1]) || 0;
+      const sec = Number(m[2]) || 0;
+      const fracStr = (m[3] || '0').padEnd(3, '0').slice(0, 3);
+      const ms = (min * 60 + sec) * 1000 + Number(fracStr);
+      out.push({ timeMs: ms, text: text || '♪' });
+    }
+  }
+  out.sort((a, b) => a.timeMs - b.timeMs);
+  return out;
+}
+
+async function loadLyricsForTrack(track) {
+  if (!track || !els.fsLyricsBody) return;
+  if (fsLyricsState.trackUid === track.uid) return;
+
+  fsLyricsState.trackUid = track.uid;
+  fsLyricsState.lines = [];
+  fsLyricsState.plainText = '';
+  fsLyricsState.activeIndex = -1;
+  els.fsLyricsBody.innerHTML = `<p class="fs-lyrics-empty">Loading lyrics...</p>`;
+
+  try {
+    const res = await LyricsAPI.getForTrack(track);
+    if (fsLyricsState.trackUid !== track.uid) return;
+
+    if (res?.syncedLyrics) {
+      const parsed = parseLrcLyrics(res.syncedLyrics);
+      if (parsed.length) {
+        fsLyricsState.lines = parsed;
+        fsLyricsState.plainText = parsed.map((l) => l.text).join('\n');
+        renderFsLyrics();
+        syncActiveLyricLine(player.positionMs || 0);
+        return;
+      }
+    }
+
+    if (res?.plainLyrics) {
+      const plainLines = String(res.plainLyrics)
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      fsLyricsState.lines = plainLines.map((text) => ({ timeMs: null, text }));
+      fsLyricsState.plainText = res.plainLyrics;
+      renderFsLyrics();
+      return;
+    }
+
+    els.fsLyricsBody.innerHTML = `<p class="fs-lyrics-empty">Lyrics aren't available for this track yet.</p>`;
+  } catch {
+    if (fsLyricsState.trackUid !== track.uid) return;
+    els.fsLyricsBody.innerHTML = `<p class="fs-lyrics-empty">Could not load lyrics right now.</p>`;
+  }
+}
+
+function renderFsLyrics() {
+  if (!els.fsLyricsBody) return;
+  if (!fsLyricsState.lines.length) {
+    els.fsLyricsBody.innerHTML = `<p class="fs-lyrics-empty">Lyrics aren't available for this track yet.</p>`;
+    return;
+  }
+  els.fsLyricsBody.innerHTML = fsLyricsState.lines
+    .map(
+      (line, idx) =>
+        `<div class="fs-lyric-line" data-lyric-idx="${idx}" ${line.timeMs !== null ? `data-lyric-ms="${line.timeMs}"` : ''}>${escapeHtml(line.text)}</div>`
+    )
+    .join('');
+}
+
+function syncActiveLyricLine(positionMs) {
+  if (!els.fsLyricsBody || !fsLyricsState.lines.length) return;
+  if (fsLyricsState.lines[0].timeMs === null) return; // Unsynced plain lyrics
+
+  let activeIdx = -1;
+  for (let i = 0; i < fsLyricsState.lines.length; i += 1) {
+    if (fsLyricsState.lines[i].timeMs <= positionMs + 250) {
+      activeIdx = i;
+    } else {
+      break;
+    }
+  }
+  if (activeIdx === fsLyricsState.activeIndex) return;
+  fsLyricsState.activeIndex = activeIdx;
+
+  const nodes = els.fsLyricsBody.querySelectorAll('.fs-lyric-line');
+  nodes.forEach((node, idx) => {
+    node.classList.toggle('active', idx === activeIdx);
+    node.classList.toggle('past', activeIdx >= 0 && idx < activeIdx);
+  });
+
+  if (activeIdx >= 0 && nodes[activeIdx] && els.fsPlayer && !els.fsPlayer.classList.contains('hidden')) {
+    // Scroll only inside #fs-lyrics-body so the outer Now Playing sheet never jumps away from the header/art
+    const body = els.fsLyricsBody;
+    const lineEl = nodes[activeIdx];
+    const targetTop = lineEl.offsetTop - body.clientHeight / 2 + lineEl.clientHeight / 2;
+    body.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+  }
+}
+
+function openFullScreenPlayer() {
+  if (!els.fsPlayer || !player.currentTrack) return;
+  closeMobileSidebar();
+  setRightPanel(false);
+  els.fsLyricsCard?.classList.remove('expanded');
+  els.fsPlayer.classList.remove('hidden');
+  els.fsPlayer.scrollTop = 0;
+  syncFullScreenPlayerUI(player.getState());
+  loadLyricsForTrack(player.currentTrack);
+}
+
+function closeFullScreenPlayer() {
+  if (!els.fsPlayer) return;
+  els.fsLyricsCard?.classList.remove('expanded');
+  els.fsPlayer.classList.add('hidden');
+}
+
+function syncFullScreenPlayerUI(pState) {
+  if (!els.fsPlayer) return;
+  const { track, activeEngine, isPlaying, isLoading, durationMs } = pState;
+
+  // Play/pause/spinner
+  const playIcon = els.btnFsPlayPause?.querySelector('.icon-play');
+  const pauseIcon = els.btnFsPlayPause?.querySelector('.icon-pause');
+  playIcon?.classList.toggle('hidden', isLoading || isPlaying);
+  pauseIcon?.classList.toggle('hidden', isLoading || !isPlaying);
+  els.fsPlaySpinner?.classList.toggle('hidden', !isLoading);
+
+  // Shuffle & Repeat sync
+  els.btnFsShuffle?.classList.toggle('active', Boolean(state.shuffle));
+  els.btnFsRepeat?.classList.toggle('active', state.repeat !== 'off');
+  els.fsRepeatOneBadge?.classList.toggle('hidden', state.repeat !== 'one');
+
+  if (!track) return;
+
+  if (els.fsContextTitle) {
+    els.fsContextTitle.textContent = state.playbackContextLabel || track.album || 'Budots';
+  }
+  if (els.fsTitle) els.fsTitle.textContent = track.title;
+  if (els.fsArtist) els.fsArtist.textContent = track.artist;
+
+  // Album Artwork
+  const artSrc = track.cover || track.coverSmall || '';
+  if (artSrc) {
+    els.fsArt.src = artSrc;
+    els.fsArt.classList.remove('hidden');
+    els.fsArtEmpty.classList.add('hidden');
+  } else {
+    els.fsArt.classList.add('hidden');
+    els.fsArtEmpty.classList.remove('hidden');
+  }
+
+  // Liked check icon (green circle check when saved, matching Spotify)
+  const liked = isTrackLiked(track.uid);
+  els.btnFsLike?.querySelector('.fs-like-outline')?.classList.toggle('hidden', liked);
+  els.btnFsLike?.querySelector('.fs-like-check')?.classList.toggle('hidden', !liked);
+  if (els.btnFsLike) {
+    els.btnFsLike.title = liked ? 'Remove from Liked Songs' : 'Save to Liked Songs';
+  }
+
+  // Offline Download icon state
+  if (els.btnFsDownload) {
+    const isOff = state.offlineUids.has(track.uid);
+    const isDl = state.downloadingUids.has(track.uid);
+    els.btnFsDownload.classList.toggle('downloaded', isOff);
+    els.btnFsDownload.classList.toggle('downloading', isDl);
+    els.btnFsDownload.title = isOff ? 'Saved Offline (tap to export MP3)' : 'Download for Offline';
+  }
+
+  // Active engine label (green device pill)
+  if (els.fsDeviceLabel) {
+    if (activeEngine === 'offline') els.fsDeviceLabel.textContent = 'Offline Storage · EQ Active';
+    else if (activeEngine === 'youtube') els.fsDeviceLabel.textContent = 'YouTube IFrame Player';
+    else if (activeEngine === 'soundcloud') els.fsDeviceLabel.textContent = 'SoundCloud Widget';
+    else els.fsDeviceLabel.textContent = 'Deezer 30s Preview';
+  }
+
+  // Remaining time initial sync
+  const dur = durationMs || (track.durationSec || 0) * 1000;
+  if (dur > 0 && els.fsTimeRemaining && player.positionMs === 0) {
+    els.fsTimeRemaining.textContent = `-${formatMs(dur)}`;
+  }
+
+  // Fetch lyrics if the full-screen sheet is open and track changed
+  if (!els.fsPlayer.classList.contains('hidden') && fsLyricsState.trackUid !== track.uid) {
+    loadLyricsForTrack(track);
+  }
+}
+
+// Full-Screen Player Event Bindings
+els.btnFsClose?.addEventListener('click', closeFullScreenPlayer);
+
+els.btnFsMore?.addEventListener('click', (e) => {
+  if (!player.currentTrack) return;
+  const customPlId = state.currentRoute.name === 'custom-playlist' ? state.currentRoute.params.id : null;
+  openTrackContextMenu(e, player.currentTrack, customPlId);
+});
+
+els.fsArtist?.addEventListener('click', () => {
+  if (player.currentTrack?.artistId) {
+    closeFullScreenPlayer();
+    navigate('artist', { id: player.currentTrack.artistId });
+  }
+});
+
+els.btnFsAddPl?.addEventListener('click', () => {
+  if (player.currentTrack) openAddToPlaylistModal(player.currentTrack);
+});
+
+els.btnFsLike?.addEventListener('click', () => {
+  if (player.currentTrack) toggleLikeTrack(player.currentTrack);
+});
+
+els.btnFsPlayPause?.addEventListener('click', () => player.togglePlay());
+els.btnFsNext?.addEventListener('click', () => playNextTrack(false));
+els.btnFsPrev?.addEventListener('click', () => playPrevTrack());
+
+els.btnFsShuffle?.addEventListener('click', () => {
+  state.shuffle = !state.shuffle;
+  els.btnShuffle?.classList.toggle('active', state.shuffle);
+  els.btnFsShuffle?.classList.toggle('active', state.shuffle);
+  showToast(state.shuffle ? 'Shuffle on' : 'Shuffle off');
+});
+
+els.btnFsRepeat?.addEventListener('click', () => {
+  const order = ['off', 'all', 'one'];
+  setLoopMode(order[(order.indexOf(state.repeat) + 1) % order.length], true);
+});
+
+els.btnFsDevice?.addEventListener('click', openStudioModal);
+
+els.btnFsDownload?.addEventListener('click', () => {
+  if (!player.currentTrack) return;
+  if (state.offlineUids.has(player.currentTrack.uid)) {
+    exportOfflineMp3(player.currentTrack.uid);
+  } else {
+    downloadTrackOffline(player.currentTrack);
+  }
+});
+
+els.btnFsShare?.addEventListener('click', async () => {
+  const track = player.currentTrack;
+  if (!track) return;
+  const shareUrl =
+    player.activeYouTubeUrl || player.activeSoundCloudUrl || window.location.href;
+  const shareText = `${track.title} — ${track.artist}`;
+  try {
+    if (navigator.share) {
+      await navigator.share({ title: track.title, text: shareText, url: shareUrl });
+      return;
+    }
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(`${shareText}\n${shareUrl}`);
+      showToast('Copied track link to clipboard', 'success');
+      return;
+    }
+  } catch {
+    // User cancelled share sheet
+    return;
+  }
+  showToast(shareText);
+});
+
+els.btnFsQueue?.addEventListener('click', () => {
+  closeFullScreenPlayer();
+  setRightPanel(true, 'queue');
+});
+
+els.btnFsLyricsExpand?.addEventListener('click', () => {
+  els.fsLyricsCard?.classList.toggle('expanded');
+});
+
+els.btnFsLyricsCopy?.addEventListener('click', async () => {
+  if (!fsLyricsState.plainText) {
+    showToast('No lyrics to share');
+    return;
+  }
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(fsLyricsState.plainText);
+      showToast('Copied lyrics to clipboard', 'success');
+    }
+  } catch {
+    showToast('Could not copy lyrics', 'error');
+  }
+});
+
+// Tap a synced lyric line to seek straight to that timestamp
+els.fsLyricsBody?.addEventListener('click', (e) => {
+  const line = e.target.closest('[data-lyric-ms]');
+  if (!line || !player.durationMs) return;
+  const targetMs = Number(line.dataset.lyricMs);
+  if (Number.isFinite(targetMs)) {
+    player.seekToFraction(targetMs / player.durationMs);
+  }
+});
+
+// Bind Full-Screen Scrubber Slider
+if (els.fsProgressSlider) {
+  bindSlider(els.fsProgressSlider, {
+    onDragStart: () => player.setSeeking(true),
+    onChange: (frac) => {
+      const dur = player.durationMs || 0;
+      updateProgressUI({
+        positionMs: Math.round(frac * dur),
+        durationMs: dur,
+        loadedProgress: player.loadedProgress,
+      });
+    },
+    onDragEnd: (frac) => {
+      player.setSeeking(false);
+      player.seekToFraction(frac);
+    },
+  });
+}
+
+// Swipe down on header or artwork to minimize on touch screens
+let fsTouchStartY = null;
+[els.fsDragHandle, els.fsArtWrap].forEach((target) => {
+  target?.addEventListener(
+    'touchstart',
+    (e) => {
+      if (e.touches.length === 1 && els.fsPlayer.scrollTop <= 2) {
+        fsTouchStartY = e.touches[0].clientY;
+      }
+    },
+    { passive: true }
+  );
+  target?.addEventListener(
+    'touchend',
+    (e) => {
+      if (fsTouchStartY === null || !e.changedTouches[0]) return;
+      const dy = e.changedTouches[0].clientY - fsTouchStartY;
+      fsTouchStartY = null;
+      if (dy > 85) closeFullScreenPlayer();
+    },
+    { passive: true }
+  );
+});
 
 // Check existing session on load
 const activeUser = getSavedAuthUser();
